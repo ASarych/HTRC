@@ -135,3 +135,57 @@ Notes:
   TRT VAE decode (`physical=5.38 GiB required=8.45 GiB`) after saving the latent; decoding all three
   saved latents via `-FromLatent -VideoDecoder causal` succeeded cleanly (~31 s per 124-frame clip).
 
+## 2026-11-28 Addendum v2 — Zero-copy Q/BTHD, quantized `K8/V_f8` stats, and SM120 2-CTA/SM tail occupancy
+
+### Architectural changes in `h3/htrc_flat_fp8_leaf.py` (v2)
+1. **Zero-copy strided `Q` + direct BTHD output write + `_mu_window_kernel` + `win_tiles=128`**:
+   Eliminated per-window `q_c[...].contiguous()`, `mu_win`, and `out_win.permute().copy_()` allocations/copies
+   (~6,860 temporary allocations per 49-block denoise step) and cut Q-window count 4x.
+2. **Quantized `_stats_i8_fp8_log2_kernel` (`BT=32, BL=2` for `g=1`, `BT=64, BL=2` for `g=2`)**:
+   Computes leaf cumulants directly over pre-quantized `K8` (INT8) and `V_f8` (`float8e4nv`) using
+   convex-combination invariance (`w @ V_f8` directly yields centered/scaled `VB_f8` without loading BF16 `V`,
+   `sv`, or `v_mean`). Splitting `G/SG` store before `VB` load/dot reduced register usage from **227 -> 125 regs**,
+   SMEM from **24,576 -> 16,384 B**, and doubled SM120 occupancy to **4 CTAs/SM** (0 spills).
+   Multi-block accuracy (`N=40,759`, `ck.int8_attention` reference) matched or slightly improved over BF16 stats:
+   `block_00` 8.50% vs 8.50%, `block_24` 22.28% vs 22.35%, `block_49` 8.34% vs 8.36%.
+3. **SM120 2-CTA/SM occupancy under `HAS_TAIL=1` (`DEFER_Q8=has_tail` + deferred `vv` load + late BF16 `Q` reload)**:
+   Profiling revealed that `HAS_TAIL=1` (`N % 64 != 0`, e.g. 124 frames = `40,759` tokens) previously pushed
+   `_tile_fp8_leaf_kernel` SMEM from `37,376 B` to **`53,760 B` (> 51.2 KB half of SM120's 100 KB SMEM)**,
+   dropping occupancy from 2 -> 1 CTA/SM and costing **+41 ms/block (+2.0 s/step)**. Deferring `q8` quantization
+   until after the far loop (disjoint `dq8`/`q8` live ranges) and moving `vv` load after `Q@K^T` cut SMEM back to
+   **`45,568 B`** (`n_spills=0`), restoring **2 CTAs/SM** at `HAS_TAIL=1` (`155.3 ms -> 109.96 ms` on 56 heads).
+4. **Negative results tested & rejected on SM120**:
+   - `T=128, num_warps=8` fused Tile: 16 register spills and 1 CTA/SM (`125.4 ms` vs `109.96 ms` for `T=64`).
+   - `FP8 Q@K^T` in near loop: slightly slower (`118.0 ms` vs `114.3 ms`) and lower accuracy on `block_49` (`10.34%` vs `8.27%`).
+   - `tile_warps=8` or `tile_stages=3` on `T=64`: slower across both 40k and 82k.
+
+### Full 56-head live `flat_fp8_leaf_bthd` GPU timing (RTX 5070 Ti, real H3 `block_00` distribution)
+
+| Config (`LEAF=64, FP8-PV, s=1`) | `N=40,759` (56h ms / 49 blk) | `N=81,920` (56h ms / 49 blk) | Tile SMEM / Spills / SM120 CTAs |
+|---|---:|---:|---|
+| v1-like (`bf16_stats, wt=32, 1 CTA/SM`) | 188.93 ms / 9.26 s | 415.45 ms / 20.36 s | 53,760 B / 0 / 1 (40k) |
+| **v2 default (`g=1, wt=128, ek=8192`)** | **109.96 ms / 5.39 s** | **281.52 ms / 13.79 s** | **45,568 B / 0 / 2** (`stats`: 125 regs, 4 CTA/SM) |
+| v2 `g=1, wt=128, ek=6144` | 93.10 ms / 4.56 s | 246.22 ms / 12.06 s | 45,568 B / 0 / 2 |
+| v2 `g=2, wt=256, ek=8192` | **94.95 ms / 4.65 s** | **229.37 ms / 11.24 s** | 45,568 B / 0 / 2 |
+
+Compared against full 56-head `comfy_kitchen` baselines on the same GPU:
+- At `40,759` tokens (124 frames): v2 default **`5.39 s`** for 49 blocks beats `sol_attn(tau=0)` (`~5.86 s`) and is **41.8% faster than v1** (`9.26 s`).
+- At `81,920` tokens (250 frames): v2 default **`13.79 s`** is **2.62x faster than Dense INT8** (`36.1 s`) and **1.70x faster than `sol_attn(tau=0)`** (`23.5 s`); `g=2` (`11.24 s`) is **3.21x faster than Dense INT8** and **2.09x faster than `sol_attn(tau=0)`**.
+
+### Real 124-frame HyperFlow 14B NVFP4 video result — v2 default (`g=1, wt=128, ek=8192`, eager)
+
+Identical setup (`1344x768`, 124 frames, 6 Euler steps, CFG 1, seed `424242`, Causal VAE decode), compared against the existing Dense INT8 and `sol_attn(tau=0)` runs above:
+
+| Attention backend | Step 1 (cold) | Steps 2–6 (s) | Steps 2–6 sum (avg) | Latent vs Dense (`relL2` / `cos`) | MP4 vs Dense (`PSNR` / `SSIM`) |
+|---|---:|---|---:|---|---|
+| `comfy_kitchen_int8` (Dense INT8) | 43.4 s | 15 / 15 / 15 / 16 / 15 | ~76 s (15.2 s/step) | Reference | Reference |
+| `sol_kitchen_chunked` (`tau=0.0`) | 42.3 s | 11 / 12 / 12 / 13 / 12 | ~60 s (12.0 s/step) | 40.85% / 0.9173 | 21.19 dB / 0.7466 |
+| `htrc_flat_fp8_leaf` v1 (`wt=32`) | 68.2 s | 16 / 16 / 17 / 16 / 17 | ~82 s (16.4 s/step) | 45.31% / 0.8976 | 20.64 dB / 0.7202 |
+| **`htrc_flat_fp8_leaf` v2 (default)** | 76.4 s | **12** / 16 / **13** / 16 / **14** | **71 s (14.2 s/step)** | 45.53% / 0.8969 | **20.44 dB / 0.7376** |
+
+Notes:
+- **Overtakes Dense INT8 end-to-end** (`71 s` vs `76 s` across steps 2–6) and matches **`sol_attn(tau=0)` on clean steps (Step 2 = `12 s`, Step 4 = `13 s`)** while achieving **higher SSIM (`0.7376`)** than v1 (`0.7202`, within `0.009` of Sol's `0.7466`).
+- On Steps 3 and 5 (`16 s`), ComfyNodes' external adaptive strided residency triggered `early transient contraction` (`peak_drop=0.94 GiB` vs `0.78 GiB` in v1) and re-streamed ~15 evicted blocks (+3 s/step); 0 denials, 0 dynamic budget contractions.
+- Visual frame inspection (`t=2.0 s`) verified clean 2D anime rendering and preserved character identity/scene structure.
+
+

@@ -97,12 +97,36 @@ class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
         )
         self.assertIn('"status": "PLANNED_ONLY"', res.stdout)
 
+    def test_convex_combination_invariance_for_quantized_stats_vb(self):
+        """Convex combination w @ V_f8 equals (w @ V - v_mean) / sv directly."""
+        rng = np.random.default_rng(2026112802)
+        v = rng.normal(loc=4.0, scale=2.5, size=(64, 128))
+        logits = rng.normal(size=(8, 64))
+        logits -= logits.max(axis=-1, keepdims=True)
+        w = np.exp(logits)
+        w /= w.sum(axis=-1, keepdims=True)
+
+        v_mean = v.mean(axis=0)
+        sv = np.maximum(np.abs(v - v_mean[None, :]).max(axis=0) / 448.0, 1e-20)
+        v_scaled = (v - v_mean[None, :]) / sv[None, :]
+
+        vb_direct = w @ v_scaled
+        vb_from_bf16 = ((w @ v) - v_mean[None, :]) / sv[None, :]
+        np.testing.assert_allclose(vb_direct, vb_from_bf16, rtol=1e-12, atol=1e-12)
+        self.assertLessEqual(np.abs(vb_direct).max(), 448.0 + 1e-9)
+
     def test_resolve_live_settings_defaults_and_opt_in_dispatch(self):
         cfg = fp8_leaf.resolve_live_fp8_leaf_settings("balanced")
         self.assertEqual(cfg["leaf"], 64)
         self.assertEqual(cfg["group"], 1)
         self.assertEqual(cfg["exact_keys"], 8192)
+        self.assertEqual(cfg["win_tiles"], 128)
+        self.assertEqual(cfg["tile_warps"], 4)
+        self.assertEqual(cfg["tile_stages"], 2)
         self.assertTrue(cfg["fp8_pv"])
+        self.assertTrue(cfg["stats_quant"])
+        self.assertEqual(cfg["stats_bt"], 32)
+        self.assertEqual(cfg["stats_bl"], 2)
         cfg_fast = fp8_leaf.resolve_live_fp8_leaf_settings("fast")
         self.assertEqual(cfg_fast["exact_keys"], 4096)
         live_src = (ROOT / "h3" / "htrc_flat_live_backend.py").read_text(encoding="utf-8")
