@@ -68,7 +68,7 @@ def flat_attention_bthd(
     # path. Graph is only valid for the fixed-math research configuration.
     choice=(os.environ.get("APL_HTRC_FLAT_DISPATCH","eager")
             if dispatch is None else str(dispatch)).strip().lower()
-    if choice not in ("eager","graph"):
+    if choice not in ("eager","graph","fp8_leaf"):
         raise ValueError(f"Unsupported APL_HTRC_FLAT_DISPATCH={choice!r}")
     if choice == "graph":
         from . import htrc_flat_directflow_live as flow
@@ -76,6 +76,11 @@ def flat_attention_bthd(
             q,k,v,heads=heads,mode=mode,tiles=tiles,
             budget_mib=budget_mib,reserve_mib=reserve_mib,
             workspace=workspace,observer=observer,
+        )
+    if choice == "fp8_leaf":
+        from . import htrc_flat_fp8_leaf as fp8_leaf
+        return fp8_leaf.flat_fp8_leaf_bthd(
+            q,k,v,heads=heads,mode=mode,observer=observer,
         )
     cap=shared.capture_from_bhsd(q,k,v,int(heads))
     s=int(cap["q_qhd"].shape[0])

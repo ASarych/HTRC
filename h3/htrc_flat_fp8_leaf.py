@@ -1,5 +1,6 @@
 """Opt-in HTRC Flat research kernels: LEAF=32/64, fused 2-pass FP8 V-smoothing PV,
-BF16 log2 stats, per-leaf INT8 K scale, and splits=1 direct output epilogue.
+BF16 log2 stats, per-leaf INT8 K scale, exact trailing-tail fusion (N % leaf != 0),
+and splits=1 direct output epilogue.
 
 Does NOT modify or replace default HTRC Flat (h3/htrc_flat_triton.py), DirectFlow
 Graph defaults, or ComfyUI production routing. Quality oracle is exact FP32 dense
@@ -8,6 +9,8 @@ attention (TF32 disabled), not bit-exact parity with legacy LEAF=16/BF16-PV Flat
 from __future__ import annotations
 
 import math
+import os
+import time
 from typing import Any
 
 import torch
@@ -71,14 +74,53 @@ def validate_config(
         raise ValueError(f"Only head_dim=128 is supported; got {dim}")
 
 
+def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
+    """Parse opt-in env knobs for APL_HTRC_FLAT_DISPATCH=fp8_leaf."""
+    norm_mode = str(mode).strip().lower()
+    default_exact = 4096 if norm_mode == "fast" else 8192
+    leaf = int(os.environ.get("APL_HTRC_FP8_LEAF", "64"))
+    group = int(os.environ.get("APL_HTRC_FP8_GROUP", "1"))
+    exact_keys = int(os.environ.get("APL_HTRC_FP8_EXACT_KEYS", str(default_exact)))
+    win_tiles = int(os.environ.get("APL_HTRC_FP8_TILES", "32"))
+    head_group = int(os.environ.get("APL_HTRC_FP8_HEAD_GROUP", "8"))
+    splits = int(os.environ.get("APL_HTRC_FP8_SPLITS", "1"))
+    fp8_pv = os.environ.get("APL_HTRC_FP8_PV", "1").strip().lower() not in {"0", "false", "no", "off"}
+    per_leaf_ks = os.environ.get(
+        "APL_HTRC_FP8_PER_LEAF_KS", "1" if leaf >= 32 else "0"
+    ).strip().lower() not in {"0", "false", "no", "off"}
+    validate_config(leaf=leaf, group=group, splits=splits, exact_keys=exact_keys, dim=128)
+    if win_tiles < group:
+        raise ValueError(f"win_tiles ({win_tiles}) must be >= group ({group})")
+    if head_group < 1:
+        raise ValueError(f"head_group must be >= 1; got {head_group}")
+    return {
+        "mode": norm_mode,
+        "leaf": leaf,
+        "group": group,
+        "exact_keys": exact_keys,
+        "win_tiles": win_tiles,
+        "head_group": head_group,
+        "splits": splits,
+        "fp8_pv": fp8_pv,
+        "per_leaf_ks": per_leaf_ks,
+        "stats_bl": 2 if leaf >= 32 else 4,
+    }
+
+
 if triton is not None:
 
     @triton.jit
-    def _quant_k_i8_pertoken_kernel(KBF, K8, KS, N, D: tl.constexpr, BR: tl.constexpr):
+    def _quant_k_i8_pertoken_kernel(
+        KBF, K8, KS, H, NKEYS, K_STRIDE_H, D: tl.constexpr, BR: tl.constexpr
+    ):
+        """Quantize first NKEYS tokens of each head from [H, N_total, D] -> [H, NKEYS, D]."""
         rr = tl.program_id(0) * BR + tl.arange(0, BR)
         dd = tl.arange(0, D)
-        active = rr < N
-        k = tl.load(KBF + rr[:, None] * D + dd[None, :], mask=active[:, None], other=0.0).to(tl.float32)
+        active = rr < (H * NKEYS)
+        h = rr // NKEYS
+        s = rr % NKEYS
+        k = tl.load(KBF + (h * K_STRIDE_H + s)[:, None] * D + dd[None, :],
+                    mask=active[:, None], other=0.0).to(tl.float32)
         scale = tl.maximum(tl.max(tl.abs(k), axis=1) * (1.0 / 127.0), 1.0e-20)
         x = tl.div_rn(k, scale[:, None])
         nearest = tl.inline_asm_elementwise(
@@ -91,15 +133,18 @@ if triton is not None:
         tl.store(KS + rr, scale, mask=active)
 
     @triton.jit
-    def _quant_k_i8_perleaf_kernel(KBF, K8, KS_LEAF, H, NB, LEAF: tl.constexpr, D: tl.constexpr):
-        """Quantize each contiguous [LEAF, D] key block with one FP32 scale."""
+    def _quant_k_i8_perleaf_kernel(
+        KBF, K8, KS_LEAF, H, NB, K_STRIDE_H, LEAF: tl.constexpr, D: tl.constexpr
+    ):
+        """Quantize each contiguous [LEAF, D] key block from [H, N_total, D] with one FP32 scale."""
         pid = tl.program_id(0)
         h = pid // NB
         l = pid % NB
         s = tl.arange(0, LEAF)
         d = tl.arange(0, D)
-        base = (h * NB + l) * LEAF
-        k = tl.load(KBF + (base + s)[:, None] * D + d[None, :]).to(tl.float32)
+        src_base = h * K_STRIDE_H + l * LEAF
+        dst_base = (h * NB + l) * LEAF
+        k = tl.load(KBF + (src_base + s)[:, None] * D + d[None, :]).to(tl.float32)
         sc = tl.maximum(tl.max(tl.abs(k)) * (1.0 / 127.0), 1.0e-20)
         x = tl.div_rn(k, sc)
         nearest = tl.inline_asm_elementwise(
@@ -108,7 +153,7 @@ if triton is not None:
             args=[x], dtype=tl.int32, is_pure=True, pack=1,
         )
         quant = tl.minimum(tl.maximum(nearest, -127), 127).to(tl.int8)
-        tl.store(K8 + (base + s)[:, None] * D + d[None, :], quant)
+        tl.store(K8 + (dst_base + s)[:, None] * D + d[None, :], quant)
         tl.store(KS_LEAF + h * NB + l, sc)
 
     @triton.jit
@@ -250,22 +295,27 @@ if triton is not None:
 
     @triton.jit
     def _tile_fp8_leaf_kernel(
-        Q, MU, G, LZ, VB, EXCL, IDX, K, V, PM, PL, PACC, OUT, SG, KS,
-        nb, kx, lps, eps, scale,
+        Q, MU, G, LZ, VB, EXCL, IDX, K8, V, KBF, PM, PL, PACC, OUT, SG, KS,
+        nb, kx, lps, eps, nkeys, ntail, scale,
         T: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, BN_NEAR: tl.constexpr,
         LEAF: tl.constexpr, GR: tl.constexpr,
-        BATCH_TILES_PER_HEAD: tl.constexpr, BATCH_KEY_ROWS: tl.constexpr,
+        BATCH_TILES_PER_HEAD: tl.constexpr,
+        BATCH_K8_ROWS: tl.constexpr,
+        BATCH_V_ROWS: tl.constexpr,
         PER_LEAF_KS: tl.constexpr = 1,
         FP8_PV: tl.constexpr = 1,
         DIRECT_OUT: tl.constexpr = 1,
+        HAS_TAIL: tl.constexpr = 0,
         SV=None, VMEAN=None,
     ):
         """Optimized HTRC Flat Tile kernel with exp2/log2, hoisted scales,
-        zero-in-loop-dequant FP8 PV, contiguous LEAF==BN_NEAR blocks, and direct output.
+        zero-in-loop-dequant FP8 PV, contiguous LEAF==BN_NEAR blocks, exact
+        trailing-tail fusion (1..63 tokens), and direct output epilogue.
         """
         t = tl.program_id(0)
         head = t // BATCH_TILES_PER_HEAD
-        key_base = head * BATCH_KEY_ROWS
+        k8_base = head * BATCH_K8_ROWS
+        v_base = head * BATCH_V_ROWS
         gt = t // GR
         sp = tl.program_id(1)
         ns = tl.num_programs(1)
@@ -321,13 +371,13 @@ if triton is not None:
             for li in range(l_lo, l_hi):
                 leaf = tl.load(IDX + gt * kx + li)
                 tok = leaf * LEAF + s_off
-                kk = tl.load(K + (key_base + tok)[:, None] * D + d[None, :])
-                vv = tl.load(V + (key_base + tok)[:, None] * D + d[None, :])
+                kk = tl.load(K8 + (k8_base + tok)[:, None] * D + d[None, :])
+                vv = tl.load(V + (v_base + tok)[:, None] * D + d[None, :])
                 if PER_LEAF_KS:
                     ksc = tl.load(KS + head * nb + leaf)
                     sc = tl.dot(q8, tl.trans(kk)).to(tl.float32) * (sq_scale_log2 * ksc)[:, None]
                 else:
-                    ksc = tl.load(KS + key_base + tok)
+                    ksc = tl.load(KS + k8_base + tok)
                     sc = tl.dot(q8, tl.trans(kk)).to(tl.float32) * (sq_scale_log2[:, None] * ksc[None, :])
                 m_new = tl.maximum(m_i, tl.max(sc, axis=1))
                 m_s = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -349,12 +399,12 @@ if triton is not None:
                 jm = j < e_hi
                 leaf = tl.load(IDX + gt * kx + j // LEAF, mask=jm, other=0)
                 tok = leaf * LEAF + j % LEAF
-                kk = tl.load(K + (key_base + tok)[:, None] * D + d[None, :], mask=jm[:, None], other=0.0)
-                vv = tl.load(V + (key_base + tok)[:, None] * D + d[None, :], mask=jm[:, None], other=0.0)
+                kk = tl.load(K8 + (k8_base + tok)[:, None] * D + d[None, :], mask=jm[:, None], other=0.0)
+                vv = tl.load(V + (v_base + tok)[:, None] * D + d[None, :], mask=jm[:, None], other=0.0)
                 if PER_LEAF_KS:
                     ksc = tl.load(KS + head * nb + leaf, mask=jm, other=0.0)
                 else:
-                    ksc = tl.load(KS + key_base + tok, mask=jm, other=0.0)
+                    ksc = tl.load(KS + k8_base + tok, mask=jm, other=0.0)
                 sc = tl.dot(q8, tl.trans(kk)).to(tl.float32) * (sq_scale_log2[:, None] * ksc[None, :])
                 sc = tl.where(jm[None, :], sc, float("-inf"))
                 m_new = tl.maximum(m_i, tl.max(sc, axis=1))
@@ -368,6 +418,28 @@ if triton is not None:
                 else:
                     acc = tl.dot(p.to(tl.bfloat16), vv, acc=acc * alpha[:, None])
                 m_i = m_new
+
+        if HAS_TAIL:
+            # Exact trailing keys beyond the last full leaf (1..63 tokens).
+            # Executed once by the final split; shares V_f8 scale/mean with main keys.
+            jt = tl.arange(0, 64)
+            jtm = (jt < ntail) & (sp == ns - 1)
+            tok_t = nkeys + jt
+            tk_bf = tl.load(KBF + (v_base + tok_t)[:, None] * D + d[None, :], mask=jtm[:, None], other=0.0)
+            tv = tl.load(V + (v_base + tok_t)[:, None] * D + d[None, :], mask=jtm[:, None], other=0.0)
+            sc_t = tl.dot(q.to(tl.bfloat16), tl.trans(tk_bf)) * (scale * 1.4426950408889634)
+            sc_t = tl.where(jtm[None, :], sc_t, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(sc_t, axis=1))
+            m_s = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p_t = tl.math.exp2(sc_t - m_s[:, None])
+            alpha_t = tl.math.exp2(m_i - m_s)
+            l_i = l_i * alpha_t + tl.sum(p_t, axis=1)
+            if FP8_PV:
+                p_t_f8 = (p_t * 448.0).to(tl.float8e4nv)
+                acc = tl.dot(p_t_f8, tv, acc=acc * alpha_t[:, None])
+            else:
+                acc = tl.dot(p_t.to(tl.bfloat16), tv, acc=acc * alpha_t[:, None])
+            m_i = m_new
 
         if DIRECT_OUT:
             out = acc / tl.maximum(l_i, 1.0e-30)[:, None]
@@ -418,6 +490,8 @@ def quantize_v_fp8_smoothed(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused 2-pass Triton V-smoothing + per-channel float8_e4m3fn quantization.
 
+    Quantizes ALL N tokens (including any trailing partial-leaf tokens) so main
+    and tail tokens share identical per-channel scale and mean.
     Returns (v_fp8 [H, N, D], sv [H, D] fp32, vmean [H, D] fp32).
     """
     _require_triton()
@@ -475,11 +549,13 @@ def flat_fp8_leaf_attention(
     warps: int = 4,
     ws: dict[str, torch.Tensor] | None = None,
     meta_out: dict[str, Any] | None = None,
+    out_bthd_slice: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Opt-in multi-head HTRC Flat attention over [H, N, 128] BF16 CUDA tensors.
 
-    N must be divisible by leaf (trailing keys < leaf are not handled here; use a
-    separate tail merger if unaligned).
+    Supports arbitrary N >= leaf, including non-multiples of leaf (trailing
+    1..leaf-1 keys are fused exactly in _tile_fp8_leaf_kernel).
+    If out_bthd_slice ([N, H, 128]) is provided, writes directly into it and returns it.
     """
     _require_triton()
     if q_hnd.ndim != 3 or k_hnd.shape != q_hnd.shape or v_hnd.shape != q_hnd.shape:
@@ -488,25 +564,23 @@ def flat_fp8_leaf_attention(
         raise ValueError("Q, K, V must be CUDA tensors")
     h, n_orig, d = map(int, q_hnd.shape)
     validate_config(leaf=leaf, group=group, splits=splits, exact_keys=exact_keys, dim=d)
-    if n_orig % leaf != 0:
-        raise ValueError(f"Sequence length N={n_orig} must be divisible by leaf={leaf}")
+    if n_orig < leaf:
+        raise ValueError(f"Sequence length N={n_orig} must be >= leaf={leaf}")
 
     scale = 1.0 / math.sqrt(d)
     nb = n_orig // leaf
+    nkeys = nb * leaf
+    ntail = n_orig - nkeys
+    has_tail = int(ntail > 0)
     kx = min(exact_keys // leaf, nb)
     tile = 64
     q_mult = tile * group
     n_pad = ((n_orig + q_mult - 1) // q_mult) * q_mult
     total_tiles = n_pad // tile
 
-    q_pad = (
-        torch.cat([q_hnd, q_hnd[:, -1:, :].expand(-1, n_pad - n_orig, -1)], dim=1).contiguous()
-        if n_pad > n_orig
-        else q_hnd.contiguous()
-    )
-    k_main = k_hnd.contiguous()
-    v_main = v_hnd.contiguous()
-    q_tiles = q_pad.view(h, total_tiles, tile, d)
+    q_c = q_hnd.contiguous()
+    k_c = k_hnd.contiguous()
+    v_c = v_hnd.contiguous()
     wt = max(group, (win_tiles // group) * group)
     wc = wt // group
     dev = q_hnd.device
@@ -520,18 +594,20 @@ def flat_fp8_leaf_attention(
             ws[name] = b
         return b
 
-    k8 = _buf("k8", (h, n_orig, d), torch.int8)
-    ks = _buf("ks", (h, nb if per_leaf_ks else n_orig), torch.float32)
+    k8 = _buf("k8", (h, nkeys, d), torch.int8)
+    ks = _buf("ks", (h, nb if per_leaf_ks else nkeys), torch.float32)
     if per_leaf_ks:
-        _quant_k_i8_perleaf_kernel[(h * nb,)](k_main, k8, ks, h, nb, LEAF=leaf, D=d, num_warps=4)
+        _quant_k_i8_perleaf_kernel[(h * nb,)](
+            k_c, k8, ks, h, nb, n_orig, LEAF=leaf, D=d, num_warps=4
+        )
     else:
-        _quant_k_i8_pertoken_kernel[(triton.cdiv(h * n_orig, 8),)](
-            k_main.view(h * n_orig, d), k8.view(h * n_orig, d), ks.view(h * n_orig),
-            h * n_orig, D=d, BR=8, num_warps=4,
+        _quant_k_i8_pertoken_kernel[(triton.cdiv(h * nkeys, 8),)](
+            k_c, k8.view(h * nkeys, d), ks.view(h * nkeys),
+            h, nkeys, n_orig, D=d, BR=8, num_warps=4,
         )
 
     if fp8_pv:
-        v_f8, sv, vmean = quantize_v_fp8_smoothed(v_main, buffers=ws)
+        v_f8, sv, vmean = quantize_v_fp8_smoothed(v_c, buffers=ws)
     else:
         v_f8 = sv = vmean = None
 
@@ -544,6 +620,7 @@ def flat_fp8_leaf_attention(
     TOPI_ws = _buf("TOPI", (h * wc, kx), torch.int64)
     IDX_ws = _buf("IDX", (h * wc, kx), torch.int32)
     EXCL_ws = _buf("EXCL", (h * wc, nb), torch.int8)
+    q_win_ws = _buf("q_win", (h, wt * tile, d), q_c.dtype)
 
     direct_out = splits == 1
     if not direct_out:
@@ -553,8 +630,8 @@ def flat_fp8_leaf_attention(
     else:
         PM_ws = PL_ws = PACC_ws = LZ_ws
 
-    out_full = _buf("out_full", (h, total_tiles, tile, d), torch.bfloat16)
-    out_w_ws = _buf("out_w", (h * wt, tile, d), torch.bfloat16)
+    out_w_ws = _buf("out_w", (h * wt, tile, d), q_c.dtype)
+    out_hnd = None if out_bthd_slice is not None else torch.empty((h, n_orig, d), device=dev, dtype=q_c.dtype)
     bn = 64
     bn_near = 64
 
@@ -562,8 +639,25 @@ def flat_fp8_leaf_attention(
         t1 = min(total_tiles, t0 + wt)
         cur_t = t1 - t0
         cur_c = cur_t // group
-        q_win = q_tiles[:, t0:t1, :, :].contiguous()
-        mu_win = q_win.view(h, cur_c, group * tile, d).mean(dim=2, dtype=torch.float32).contiguous()
+        row_start = t0 * tile
+        row_padded = cur_t * tile
+        row_end = min(n_orig, row_start + row_padded)
+        valid_rows = row_end - row_start
+
+        if valid_rows == row_padded:
+            q_win_flat = q_c[:, row_start:row_end, :].contiguous()
+            mu_win = q_win_flat.view(h, cur_c, group * tile, d).mean(dim=2, dtype=torch.float32).contiguous()
+        else:
+            q_buf = q_win_ws[:, :row_padded, :]
+            q_buf[:, :valid_rows, :].copy_(q_c[:, row_start:row_end, :])
+            q_buf[:, valid_rows:, :].copy_(q_c[:, row_end - 1:row_end, :].expand(-1, row_padded - valid_rows, -1))
+            q_win_flat = q_buf.contiguous()
+            grouped = q_win_flat.view(h, cur_c, group * tile, d)
+            mu_win = grouped.mean(dim=2, dtype=torch.float32).contiguous()
+            rem = valid_rows % (group * tile)
+            if rem != 0:
+                last_c = (valid_rows - 1) // (group * tile)
+                mu_win[:, last_c, :] = grouped[:, last_c, :rem, :].mean(dim=1, dtype=torch.float32)
 
         G = G_ws[:h * cur_c]
         VB = VB_ws[:h * cur_c]
@@ -577,7 +671,7 @@ def flat_fp8_leaf_attention(
 
         blocks = math.ceil(cur_c / stats_bt)
         c_stats = _stats_bf16_log2_kernel[(h * blocks, triton.cdiv(nb, stats_bl))](
-            mu_win.view(h * cur_c, d), k_main, v_main, G, LZ, VB, SG,
+            mu_win.view(h * cur_c, d), k_c, v_c, G, LZ, VB, SG,
             nb, scale, D=d, BT=stats_bt, LEAF=leaf, BL=stats_bl,
             BATCH_TILES_PER_HEAD=cur_c, BATCH_KEY_ROWS=n_orig,
             BATCH_TILE_BLOCKS_PER_HEAD=blocks,
@@ -589,7 +683,7 @@ def flat_fp8_leaf_attention(
 
         lps_sel = _split(nb, 4, 32)
         _rowmax_log2_kernel[(h * cur_c, triton.cdiv(nb, lps_sel))](
-            q_win.view(h * cur_c, group * tile, d), mu_win.view(h * cur_c, d),
+            q_win_flat.view(h * cur_c, group * tile, d), mu_win.view(h * cur_c, d),
             G, LZ, SEL, SG, nb, lps_sel, T=group * tile, D=d, BN=32,
             num_warps=4, num_stages=1,
         )
@@ -604,35 +698,115 @@ def flat_fp8_leaf_attention(
         out_win = out_w_ws[:h * cur_t]
 
         c_tile = _tile_fp8_leaf_kernel[(h * cur_t, splits)](
-            q_win.view(h * cur_t, tile, d), mu_win.view(h * cur_c, d),
+            q_win_flat.view(h * cur_t, tile, d), mu_win.view(h * cur_c, d),
             G, LZ, VB, EXCL, IDX,
-            k8.view(h * n_orig, d),
-            (v_f8.view(h * n_orig, d) if fp8_pv else v_main.view(h * n_orig, d)),
+            k8.view(h * nkeys, d),
+            (v_f8.view(h * n_orig, d) if fp8_pv else v_c.view(h * n_orig, d)),
+            k_c.view(h * n_orig, d),
             (PM_ws if direct_out else PM_ws[:h * cur_t]),
             (PL_ws if direct_out else PL_ws[:h * cur_t]),
             (PACC_ws if direct_out else PACC_ws[:h * cur_t]),
             (out_win if direct_out else LZ),
-            SG, (ks.view(h * nb) if per_leaf_ks else ks.view(h * n_orig)),
-            nb, kx, lps, eps, scale,
+            SG, (ks.view(h * nb) if per_leaf_ks else ks.view(h * nkeys)),
+            nb, kx, lps, eps, nkeys, ntail, scale,
             T=tile, D=d, BN=bn, BN_NEAR=bn_near, LEAF=leaf, GR=group,
-            BATCH_TILES_PER_HEAD=cur_t, BATCH_KEY_ROWS=n_orig,
+            BATCH_TILES_PER_HEAD=cur_t, BATCH_K8_ROWS=nkeys, BATCH_V_ROWS=n_orig,
             PER_LEAF_KS=int(per_leaf_ks), FP8_PV=int(fp8_pv),
-            DIRECT_OUT=int(direct_out),
+            DIRECT_OUT=int(direct_out), HAS_TAIL=has_tail,
             SV=(sv if fp8_pv else LZ), VMEAN=(vmean if fp8_pv else LZ),
             num_warps=warps, num_stages=stages,
         )
         if meta_out is not None and "tile" not in meta_out:
             meta_out["tile"] = compile_meta(c_tile)
 
-        if direct_out:
-            out_full[:, t0:t1].copy_(out_win.view(h, cur_t, tile, d))
-        else:
+        if not direct_out:
             _merge_exp2_fp8_kernel[(h * cur_t,)](
                 PM_ws[:h * cur_t], PL_ws[:h * cur_t], PACC_ws[:h * cur_t],
                 out_win, NS=splits, T=tile, D=d, FP8_PV=int(fp8_pv),
                 SV=(sv if fp8_pv else LZ), VMEAN=(vmean if fp8_pv else LZ),
                 BATCH_TILES_PER_HEAD=cur_t, num_warps=4,
             )
-            out_full[:, t0:t1].copy_(out_win.view(h, cur_t, tile, d))
 
-    return out_full.view(h, n_pad, d)[:, :n_orig, :].clone()
+        out_valid = out_win.view(h, row_padded, d)[:, :valid_rows, :]
+        if out_bthd_slice is not None:
+            out_bthd_slice[row_start:row_end].copy_(out_valid.permute(1, 0, 2))
+        else:
+            out_hnd[:, row_start:row_end, :].copy_(out_valid)
+
+    return out_bthd_slice if out_bthd_slice is not None else out_hnd
+
+
+@torch.inference_mode()
+def flat_fp8_leaf_bthd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    heads: int,
+    mode: str = "balanced",
+    observer=None,
+) -> torch.Tensor:
+    """Live H3 adapter entrypoint: BHSD [1, H, S, 128] -> BTHD [1, S, H, 128].
+
+    Invoked only via explicit APL_HTRC_FLAT_DISPATCH=fp8_leaf. Processes heads
+    in bounded groups (default 8) with zero-copy BHSD slicing and frees all
+    transient buffers before returning.
+    """
+    _require_triton()
+    if torch.is_grad_enabled():
+        raise RuntimeError("HTRC FP8-Leaf live backend is inference-only")
+    if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
+        raise ValueError(f"Expected matching 4D BHSD Q/K/V, got {tuple(q.shape)}")
+    batch_size, h_total, seq_len, dim = map(int, q.shape)
+    if batch_size != 1 or h_total != int(heads) or dim != 128:
+        raise ValueError(f"Expected [1, {heads}, S, 128] BHSD, got {tuple(q.shape)}")
+    if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+        raise ValueError("HTRC FP8-Leaf live backend requires BF16 Q/K/V")
+
+    cfg = resolve_live_fp8_leaf_settings(mode)
+    dev = q.device
+    out = torch.empty((seq_len, h_total, dim), device=dev, dtype=q.dtype)
+    t0 = time.perf_counter()
+    ws: dict[str, torch.Tensor] = {}
+    try:
+        hg = min(cfg["head_group"], h_total)
+        for begin in range(0, h_total, hg):
+            end = min(h_total, begin + hg)
+            # BHSD [1, H, S, 128] slices along H are already contiguous (zero copy)
+            flat_fp8_leaf_attention(
+                q[0, begin:end],
+                k[0, begin:end],
+                v[0, begin:end],
+                leaf=cfg["leaf"],
+                exact_keys=cfg["exact_keys"],
+                group=cfg["group"],
+                splits=cfg["splits"],
+                win_tiles=cfg["win_tiles"],
+                fp8_pv=cfg["fp8_pv"],
+                per_leaf_ks=cfg["per_leaf_ks"],
+                stats_bl=cfg["stats_bl"],
+                ws=ws,
+                out_bthd_slice=out[:, begin:end, :],
+            )
+    except BaseException:
+        del out
+        raise
+    finally:
+        ws.clear()
+
+    if observer is not None:
+        observer("htrc_flat_fp8_leaf_dispatch", {
+            "backend": "htrc_flat_fp8_leaf",
+            "heads": h_total,
+            "tokens": seq_len,
+            "leaf": cfg["leaf"],
+            "group": cfg["group"],
+            "exact_keys": cfg["exact_keys"],
+            "fp8_pv": cfg["fp8_pv"],
+            "splits": cfg["splits"],
+            "head_group": cfg["head_group"],
+            "call_wall_ms": (time.perf_counter() - t0) * 1000.0,
+            "free_bytes": torch.cuda.mem_get_info(dev)[0],
+            "ts_perf": time.perf_counter(),
+        })
+    return out.unsqueeze(0)

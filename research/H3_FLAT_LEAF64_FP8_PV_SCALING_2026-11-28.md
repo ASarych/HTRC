@@ -95,4 +95,43 @@ Stage breakdown at `N=81,920` (`H=8`, ms):
 3. **Quality surprise on deeper blocks (`block_24` and `block_49`):** `leaf32_8k_fp8pv_s1_g1` and `leaf64_8k_fp8pv_s1_g1` are **more accurate than legacy `orig_leaf16_bal512`** on both `block_24` (20.21% / 22.45% vs 23.62%) and `block_49` (7.21% / 7.25% vs 7.69%).
 4. **Warning on `group=4` (and `LEAF=64 + group=4`):** Sharing one center across 256 sequential queries (`group=4`) degrades `block_49` from ~7.2% to ~16.2–16.6% L2, and combining `LEAF=64 + group=4` causes severe far-logit overshoot on head 1 (up to 69.9% per-head L2 / 39.0% global on `block_00`). Do **not** use `LEAF=64 + group=4` on sequential query order without semantic clustering or far-logit clamping.
 5. **Honest comparison vs `Sol`:** On short contexts (`18,688` tokens), native C++/CUTLASS `ck_int8_dense` (5.35 ms) and `ck_sol_tau0` (4.15 ms) remain faster than HTRC Flat (`7.40 ms` at `leaf64_8k_g1`). Furthermore, on `block_24` at 40k, `ck_sol_tau0` achieves 6.70% L2 vs 20.2–23.6% for fixed-8k-key HTRC Flat because `tau=0` dynamically routes roughly half of all key blocks (~20k keys) exactly. HTRC Flat's genuine niche is long context (`>= 40k–82k+`) under tight 16 GiB VRAM budgets using `leaf64_8k_fp8pv_s1_g1` (or `leaf32_8k_fp8pv_s1_g1` / `leaf64_8k_fp8pv_s1_g2`).
-6. **Still UNRUN:** Full 56-head CUDA Graph integration into `htrc_flat_directflow_live.py`, trailing partial-leaf (`N % leaf != 0`) tail merger, and end-to-end 6-step video visual parity for `LEAF=64/FP8-PV`.
+6. **Still UNRUN:** Full 56-head CUDA Graph integration into `htrc_flat_directflow_live.py`
+   and 5 s Full HD (~82k tokens) real-video run.
+
+## 2026-11-28 Addendum — Exact trailing tail (`N % leaf != 0`) and real 124-frame HyperFlow video A/B
+
+Added zero-copy exact trailing-key fusion (`1..leaf-1` tokens, `HAS_TAIL=1`) inside `_tile_fp8_leaf_kernel`
+and opt-in live H3 dispatch (`APL_HTRC_FLAT_DISPATCH=fp8_leaf`) in `h3/htrc_flat_live_backend.py`
+via zero-copy BHSD head-group slicing (`H_group=8`), keeping `"eager"` and `"graph"` unchanged.
+
+### Unaligned full-capture accuracy (`attention_block_00_call_01.pt`, `ck.int8_attention` reference)
+- `N = 40,759` (`ntail = 55`): full-N relL2 **8.50%**, last-64 tail rows relL2 **2.545%**, all finite.
+- `N = 18,723` (`ntail = 35`): full-N relL2 **10.246%**, all finite.
+
+### Real 124-frame (40,759-token) HyperFlow 14B NVFP4 video comparison (RTX 5070 Ti 16 GiB)
+
+Common setup: `minimax_h3_ref2va_hyperflow_flash_14b-nvfp4_from_int8.safetensors`,
+encoder `p-h3-image_text_encoder_w4a8.safetensors`, prompt `bear_fight_reference.txt`,
+reference `APL_klein_quality_anime_safe20_seed20260911_00001_.png`, `1344x768`, **124 frames**
+(**40,759 tokens**, 56 heads, 49 blocks), 6 Euler steps, CFG 1, seed `424242`.
+All three 6-step denoised latents (`(1, 24, 37, 48, 84)`, all finite) were decoded identically
+with `-VideoDecoder causal` to `1344x768`, 24 fps, 5.17 s `.mp4`. One run per configuration.
+
+| Attention backend | Step 1 (cold) | Steps 2–6 (approx. s) | Steps 2–6 sum | VRAM notes | Latent vs Dense (`relL2` / `cos`) | MP4 vs Dense (`PSNR` / `SSIM`) |
+|---|---:|---|---:|---|---|---|
+| `comfy_kitchen_int8` (Dense INT8) | 43.4 s | 15 / 15 / 15 / 16 / 15 | **~76 s** (15.2 s/step) | 3 contractions, 0 denials | Reference | Reference |
+| `sol_kitchen_chunked` (`tau=0.0`) | 42.3 s | 11 / 12 / 12 / 13 / 12 | **~60 s** (12.0 s/step) | 0 contractions, 0 denials | 40.85% / 0.9173 | **21.19 dB** / **0.7466** |
+| **`htrc_flat_fp8_leaf` (`LEAF=64, 8k, FP8-PV, g=1, s=1`, eager)** | 68.2 s | 16 / 16 / 17 / 16 / 17 | **~82 s** (16.4 s/step) | **0.78 GiB peak drop**, 8.67 GiB free, 0 contractions/denials | 45.31% / 0.8976 | **20.64 dB** / **0.7202** |
+
+Notes:
+- Previous fastest documented 124-frame HTRC Flat run (`README.md`, 2026-10-02, `fast` 256 leaves)
+  was **24.4–25.0 s/step**. Eager `htrc_flat_fp8_leaf` (`balanced` 8k exact keys, no CUDA Graph)
+  reaches **16–17 s/step** (~1.5x faster end-to-end denoise step than prior HTRC Flat, within
+  ~1.2 s/step of C++/CUTLASS `comfy_kitchen_int8`, and ~4.4 s/step behind `sol_kitchen_chunked tau=0`).
+- Visual frame inspection (`t=2.0 s`) confirmed clean 2D anime rendering, preserved character
+  identity/wardrobe/armor/composition, and no corruption or color drift.
+- Cross-comparison `fp8leaf64_g1` vs `sol_tau0`: PSNR `20.29 dB`, SSIM `0.7154`.
+- Host RAM note: during the initial TRT VAE decode after denoising, host lifecycle admission denied
+  TRT VAE decode (`physical=5.38 GiB required=8.45 GiB`) after saving the latent; decoding all three
+  saved latents via `-FromLatent -VideoDecoder causal` succeeded cleanly (~31 s per 124-frame clip).
+

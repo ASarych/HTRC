@@ -97,6 +97,18 @@ class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
         )
         self.assertIn('"status": "PLANNED_ONLY"', res.stdout)
 
+    def test_resolve_live_settings_defaults_and_opt_in_dispatch(self):
+        cfg = fp8_leaf.resolve_live_fp8_leaf_settings("balanced")
+        self.assertEqual(cfg["leaf"], 64)
+        self.assertEqual(cfg["group"], 1)
+        self.assertEqual(cfg["exact_keys"], 8192)
+        self.assertTrue(cfg["fp8_pv"])
+        cfg_fast = fp8_leaf.resolve_live_fp8_leaf_settings("fast")
+        self.assertEqual(cfg_fast["exact_keys"], 4096)
+        live_src = (ROOT / "h3" / "htrc_flat_live_backend.py").read_text(encoding="utf-8")
+        self.assertIn('APL_HTRC_FLAT_DISPATCH","eager"', live_src)
+        self.assertIn('choice == "fp8_leaf"', live_src)
+
 
 if __name__ == "__main__":
     unittest.main()
