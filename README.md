@@ -40,6 +40,31 @@ stage, but the full input-to-output batched preparation was
 fused K8 candidate remains **GPU UNRUN**. This branch is not
 a production switch, nor native 56-distinct-head model validation.
 
+## 2026-11-28 — Opt-in FP8-Leaf Flat HTRC (`h3/htrc_flat_fp8_leaf.py`, merged into `main`)
+
+`h3/htrc_flat_fp8_leaf.py` introduces opt-in (`APL_HTRC_FLAT_DISPATCH=fp8_leaf`) `LEAF=64`, fused 2-pass `float8_e4m3fn` V-smoothing + zero-in-loop-dequant FP8 PV, quantized `K8/V_f8` cumulant stats (125 regs, 4 CTAs/SM on SM120), SM120 2-CTA/SM tail occupancy, normalized softmax-mass routing (`SEL_MASS`), and low-VRAM `head_group=4` dispatch (`0.69 GiB` live peak drop). Legacy defaults (`h3/htrc_flat_triton.py`, `APL_HTRC_FLAT_DISPATCH=eager|graph`) remain unchanged.
+
+Verified RTX 5070 Ti (SM120, 16 GiB) measurements on MiniMax-H3 (56 heads, 49 blocks):
+- **Real 124-frame (`1344×768`, `40,759` tokens, 6 Euler steps) HyperFlow 14B NVFP4 video:**
+  - `comfy_kitchen.int8_attention` (Dense INT8): `15/15/15/16/15 s` (~76 s, 15.2 s/step).
+  - `comfy_kitchen.sol_attn` (`tau=0.0`): `11/12/12/13/12 s` (~60 s, 12.0 s/step).
+  - `htrc_flat_fp8_leaf` v2 (`ek=8192, legacy` selection): `12/16/13/16/14 s` (71 s, 14.2 s/step; vs Dense PSNR `20.44 dB`, SSIM `0.7376`).
+  - `htrc_flat_fp8_leaf` v3 (`ek=5120, mass` selection, `hg=4`): **`10/15/11/16/11 s`** (**63 s**, 12.6 s/step; clean steps **`10–11 s/step`**, faster than `sol_attn(tau=0)`).
+- **Long-context 56-head GPU scaling (`N=81,920` tokens, 49 blocks):**
+  - Dense INT8: `36.1 s` | `sol_attn(tau=0)`: `23.5 s` | `htrc_flat_fp8_leaf` v3 (`g=1, ek=5120`): **`13.59 s`** (**2.66× vs Dense**, **1.73× vs Sol**) | `g=2, ek=5120`: **`11.00 s`** (**3.28× vs Dense**, **2.14× vs Sol**).
+- **Runtime tuning knobs:** `APL_HTRC_FLAT_DISPATCH=fp8_leaf`, `APL_HTRC_FP8_EXACT_KEYS` (default `5120`; set `8192` for tighter camera/Dense trajectory parity), `APL_HTRC_FP8_SEL_MODE` (`mass` | `rel` | `legacy`), `APL_HTRC_FP8_GROUP` (`1` | `2`), `APL_HTRC_FP8_HEAD_GROUP` (default `4`; increase to `14..28` on 80–192 GiB server GPUs).
+
+Full scaling tables, ablations, and negative results: [research/H3_FLAT_LEAF64_FP8_PV_SCALING_2026-11-28.md](research/H3_FLAT_LEAF64_FP8_PV_SCALING_2026-11-28.md).
+
+## Next Step: HTRC-Aware Training / Fine-Tuning
+
+Training-free inference optimization on Triton is now close to hardware saturation (~4.4 s attention + ~6.1 s non-attention H3 work per 124-frame step), and remaining quality trade-offs (diffuse mid-block attention on `block_24`, camera/background drift when lowering `exact_keys` to `5120`, and `group=2/4` grouping error) come from evaluating a Dense-pretrained DiT under approximate sparse routing.
+
+**The next step is HTRC-aware fine-tuning / LoRA adaptation** (e.g., LoRA on `W_q, W_k, W_v, W_o` with Dense-teacher velocity distillation):
+1. **Differentiable HTRC backward pass:** add a Triton backward kernel (or straight-through exact-leaf + differentiable far-cumulant `(G, VB, LZ)` autograd wrapper) so gradients reach `W_q` and `W_k` with $O(N)$ memory.
+2. **Leaf sharpening & lower exact-key budget:** train the model to concentrate attention mass into compact `LEAF=64` blocks and adapt late temporal/camera heads (`block_49`), enabling `exact_keys=2048–4096` and `group=2` without camera or background snap-back.
+3. **Long-context / server-GPU training:** leverage HTRC's near-linear scaling in the `80k–250k+` token regime to fine-tune directly on 1080p / long-duration video clips where $O(N^2)$ Dense attention is memory- and compute-prohibitive.
+
 ## What is mathematically established
 
 For finite attention, at scaled query s define Z(s)=Σ exp(s·k), L=log Z, conditional value u=Σp·v. Then

@@ -226,5 +226,14 @@ Notes:
 - **Root cause of Steps 3 & 5 spikes (`15 / 16 s`):** Even with v3 `peak_drop = 0.69 GiB` (`8.76 GiB` free), external `ComfyNodes/tools/h3_memory_math.py` hardcodes legacy `attention=3.05 GiB / reserve=3.46 GiB` for `htrc_flat_gpu`, creating a 31↔19 block sawtooth eviction cycle on odd steps (`early transient contraction`, `denials=0`, `contractions=0`).
 - **Visual inspection (`t=2.0 s`):** Clean, sharp 2D anime rendering (cleaner character torso/arm than v2); lower pixel-wise PSNR/SSIM vs Dense reflects a slight motion-phase/pose shift across 6 Euler steps rather than visual degradation. Users prioritizing tighter Dense latent matching can set `APL_HTRC_FP8_EXACT_KEYS=8192` (`4.46% / 11.55% / 6.45%` single-block L2).
 
+## Next Step: HTRC-Aware Training / Fine-Tuning
+
+Real-video inspection of v3 (`ek=5120, sel_mode=mass`) confirmed that while individual frames are sharp and clean steps reach `10–11 s`, reducing `exact_keys` on a Dense-pretrained checkpoint can introduce temporal camera/background drift (camera shifts then snaps back toward the reference background due to higher `block_49` error and multi-step accumulation).
+
+Training-free Triton kernel optimization is now close to hardware saturation; **HTRC-aware fine-tuning (LoRA / QKVO adaptation with Dense-teacher distillation) is the next step**:
+1. Implement a differentiable HTRC backward pass (straight-through top-$k$ routing with exact-leaf + far-cumulant `(G, VB, LZ)` gradients reaching `W_q` and `W_k`, followed by a Triton backward kernel for $O(N)$ long-context training).
+2. Fine-tune under `LEAF=64` with `exact_keys=2048–4096` and `group=2` to sharpen leaf distributions, eliminate temporal/camera drift, and target `~8.5–9.0 s/step` on 124 frames (`~5–6x` over Dense INT8 at `82k+` tokens).
+
+
 
 
