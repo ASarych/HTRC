@@ -115,14 +115,42 @@ class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
         np.testing.assert_allclose(vb_direct, vb_from_bf16, rtol=1e-12, atol=1e-12)
         self.assertLessEqual(np.abs(vb_direct).max(), 448.0 + 1e-9)
 
+    def test_sel_mass_eliminates_single_row_logit_dominance(self):
+        """Per-row softmax normalization stops 1 high-offset outlier row from hijacking top-k."""
+        # 64 query rows, 8 leaves:
+        # Row 0 has huge +30 offset peaking on leaf 0, slight score on leaf 1.
+        # Rows 1..63 all peak strongly on leaf 2 with normal logit scale (~5).
+        scores = np.zeros((64, 8), dtype=np.float64)
+        scores[0, :] = 30.0
+        scores[0, 0] = 35.0
+        scores[0, 1] = 31.0
+        scores[1:, :] = 0.0
+        scores[1:, 2] = 10.0
+
+        # Legacy unnormalized rowmax puts leaves 0 and 1 ahead of leaf 2 (31 > 10)
+        legacy_sel = scores.max(axis=0)
+        self.assertGreater(legacy_sel[1], legacy_sel[2])
+
+        # Normalized mass + 4*peak puts leaf 2 (#1 for 63 rows) far ahead of leaf 1
+        shifted = scores - scores.max(axis=1, keepdims=True)
+        p = np.exp2(shifted)
+        p /= p.sum(axis=1, keepdims=True)
+        mass_sel = p.sum(axis=0) + 4.0 * p.max(axis=0)
+        self.assertGreater(mass_sel[2], mass_sel[0])
+        self.assertGreater(mass_sel[2], mass_sel[1])
+        self.assertGreater(mass_sel[0], mass_sel[1])
+
     def test_resolve_live_settings_defaults_and_opt_in_dispatch(self):
         cfg = fp8_leaf.resolve_live_fp8_leaf_settings("balanced")
         self.assertEqual(cfg["leaf"], 64)
         self.assertEqual(cfg["group"], 1)
-        self.assertEqual(cfg["exact_keys"], 8192)
+        self.assertEqual(cfg["exact_keys"], 5120)
+        self.assertEqual(cfg["head_group"], 4)
         self.assertEqual(cfg["win_tiles"], 128)
         self.assertEqual(cfg["tile_warps"], 4)
         self.assertEqual(cfg["tile_stages"], 2)
+        self.assertEqual(cfg["sel_mode"], "mass")
+        self.assertEqual(cfg["sel_peak_weight"], 4.0)
         self.assertTrue(cfg["fp8_pv"])
         self.assertTrue(cfg["stats_quant"])
         self.assertEqual(cfg["stats_bt"], 32)

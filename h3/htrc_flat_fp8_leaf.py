@@ -80,15 +80,17 @@ def validate_config(
 def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
     """Parse opt-in env knobs for APL_HTRC_FLAT_DISPATCH=fp8_leaf."""
     norm_mode = str(mode).strip().lower()
-    default_exact = 4096 if norm_mode == "fast" else 8192
+    default_exact = 4096 if norm_mode == "fast" else 5120
     leaf = int(os.environ.get("APL_HTRC_FP8_LEAF", "64"))
     group = int(os.environ.get("APL_HTRC_FP8_GROUP", "1"))
     exact_keys = int(os.environ.get("APL_HTRC_FP8_EXACT_KEYS", str(default_exact)))
     win_tiles = int(os.environ.get("APL_HTRC_FP8_TILES", "128"))
-    head_group = int(os.environ.get("APL_HTRC_FP8_HEAD_GROUP", "8"))
+    head_group = int(os.environ.get("APL_HTRC_FP8_HEAD_GROUP", "4"))
     splits = int(os.environ.get("APL_HTRC_FP8_SPLITS", "1"))
     tile_warps = int(os.environ.get("APL_HTRC_FP8_TILE_WARPS", "4"))
     tile_stages = int(os.environ.get("APL_HTRC_FP8_TILE_STAGES", "2"))
+    sel_mode = os.environ.get("APL_HTRC_FP8_SEL_MODE", "mass").strip().lower()
+    sel_peak_weight = float(os.environ.get("APL_HTRC_FP8_SEL_PEAK", "4.0"))
     fp8_pv = os.environ.get("APL_HTRC_FP8_PV", "1").strip().lower() not in {"0", "false", "no", "off"}
     per_leaf_ks = os.environ.get(
         "APL_HTRC_FP8_PER_LEAF_KS", "1" if leaf >= 32 else "0"
@@ -105,6 +107,10 @@ def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
         raise ValueError(f"tile_warps must be 4 or 8; got {tile_warps}")
     if tile_stages not in (1, 2, 3):
         raise ValueError(f"tile_stages must be 1, 2, or 3; got {tile_stages}")
+    if sel_mode not in ("mass", "rel", "legacy"):
+        raise ValueError(f"sel_mode must be 'mass', 'rel', or 'legacy'; got {sel_mode!r}")
+    if sel_peak_weight < 0.0:
+        raise ValueError(f"sel_peak_weight must be >= 0; got {sel_peak_weight}")
     return {
         "mode": norm_mode,
         "leaf": leaf,
@@ -115,6 +121,8 @@ def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
         "splits": splits,
         "tile_warps": tile_warps,
         "tile_stages": tile_stages,
+        "sel_mode": sel_mode,
+        "sel_peak_weight": sel_peak_weight,
         "fp8_pv": fp8_pv,
         "per_leaf_ks": per_leaf_ks,
         "stats_quant": stats_quant and fp8_pv,
@@ -410,6 +418,70 @@ if triton is not None:
             tl.store(SEL + t * nb + c, tl.max(sc, axis=0) + lz, mask=cm)
 
     @triton.jit
+    def _sel_norm_log2_kernel(
+        Q, MU, G, LZ, SEL, SG, row_start, n_orig, nb, peak_weight,
+        BATCH_CENTERS_PER_HEAD: tl.constexpr,
+        T: tl.constexpr, D: tl.constexpr, BN: tl.constexpr,
+        USE_MASS: tl.constexpr = 1,
+    ):
+        """Per-row normalized leaf importance kernel (eliminates single-row logit dominance).
+
+        USE_MASS=1: SEL[t, l] = sum_r p[r, l] + peak_weight * max_r p[r, l],
+                    where p[r, l] = softmax_l(dq[r] @ G[l] + LZ[l]).
+        USE_MASS=0: SEL[t, l] = max_r (dq[r] @ G[l] + LZ[l] - row_max[r]) <= 0.
+        """
+        t = tl.program_id(0)
+        head = t // BATCH_CENTERS_PER_HEAD
+        local_c = t % BATCH_CENTERS_PER_HEAD
+        row = row_start + local_c * T + tl.arange(0, T)
+        rm = row < n_orig
+        d = tl.arange(0, D)
+
+        q = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        mu = tl.load(MU + t * D + d)
+        dq = tl.where(rm[:, None], q - mu[None, :], 0.0)
+        sdq = tl.maximum(tl.max(tl.abs(dq), axis=1) * (1.0 / 127.0), 1.0e-20)
+        x = dq / sdq[:, None]
+        dq8 = tl.minimum(tl.maximum(tl.where(x >= 0, x + 0.5, x - 0.5), -127.0), 127.0).to(tl.int8)
+        sdq_log2 = sdq * 1.4426950408889634
+
+        row_max = tl.full((T,), float("-inf"), tl.float32)
+        row_sum = tl.zeros((T,), tl.float32)
+        for n0 in range(0, nb, BN):
+            c = n0 + tl.arange(0, BN)
+            cm = c < nb
+            lz = tl.load(LZ + t * nb + c, mask=cm, other=float("-inf"))
+            g = tl.load(G + (t * nb + c)[:, None] * D + d[None, :], mask=cm[:, None], other=0.0)
+            sgc = tl.load(SG + t * nb + c, mask=cm, other=0.0)
+            sc = tl.dot(dq8, tl.trans(g)).to(tl.float32) * (sdq_log2[:, None] * sgc[None, :]) + lz[None, :]
+            sc = tl.where(cm[None, :], sc, float("-inf"))
+            m_new = tl.maximum(row_max, tl.max(sc, axis=1))
+            if USE_MASS:
+                m_s = tl.where(m_new == float("-inf"), 0.0, m_new)
+                row_sum = row_sum * tl.math.exp2(row_max - m_s) + tl.sum(tl.math.exp2(sc - m_s[:, None]), axis=1)
+            row_max = m_new
+
+        if USE_MASS:
+            norm = tl.where(row_max == float("-inf"), 0.0, row_max + tl.math.log2(tl.maximum(row_sum, 1.0e-30)))
+        else:
+            norm = tl.where(row_max == float("-inf"), 0.0, row_max)
+
+        for n0 in range(0, nb, BN):
+            c = n0 + tl.arange(0, BN)
+            cm = c < nb
+            lz = tl.load(LZ + t * nb + c, mask=cm, other=float("-inf"))
+            g = tl.load(G + (t * nb + c)[:, None] * D + d[None, :], mask=cm[:, None], other=0.0)
+            sgc = tl.load(SG + t * nb + c, mask=cm, other=0.0)
+            sc = tl.dot(dq8, tl.trans(g)).to(tl.float32) * (sdq_log2[:, None] * sgc[None, :]) + lz[None, :] - norm[:, None]
+            if USE_MASS:
+                p = tl.where(rm[:, None], tl.math.exp2(sc), 0.0)
+                score = tl.sum(p, axis=0) + peak_weight * tl.max(p, axis=0)
+                tl.store(SEL + t * nb + c, score, mask=cm)
+            else:
+                sc = tl.where(rm[:, None], sc, float("-inf"))
+                tl.store(SEL + t * nb + c, tl.max(sc, axis=0), mask=cm)
+
+    @triton.jit
     def _tile_fp8_leaf_kernel(
         Q, MU, G, LZ, VB, EXCL, IDX, K8, V, KBF, PM, PL, PACC, OUT, SG, KS,
         row_start, n_orig, nb, kx, lps, eps, nkeys, ntail, scale,
@@ -698,7 +770,7 @@ def flat_fp8_leaf_attention(
     v_hnd: torch.Tensor,
     *,
     leaf: int = 64,
-    exact_keys: int = 8192,
+    exact_keys: int = 5120,
     group: int = 1,
     splits: int = 1,
     win_tiles: int = 128,
@@ -707,6 +779,8 @@ def flat_fp8_leaf_attention(
     stats_quant: bool = True,
     stats_bt: int | None = None,
     stats_bl: int | None = None,
+    sel_mode: str = "mass",
+    sel_peak_weight: float = 4.0,
     stages: int = 2,
     warps: int = 4,
     ws: dict[str, torch.Tensor] | None = None,
@@ -860,12 +934,19 @@ def flat_fp8_leaf_attention(
         if meta_out is not None and "stats" not in meta_out:
             meta_out["stats"] = compile_meta(c_stats)
 
-        lps_sel = _split(nb, 4, 32)
-        _rowmax_log2_direct_kernel[(h * cur_c, triton.cdiv(nb, lps_sel))](
-            q_c, MU, G, LZ, SEL, SG, row_start, n_orig, nb, lps_sel,
-            BATCH_CENTERS_PER_HEAD=cur_c, T=group * tile, D=d, BN=32,
-            num_warps=4, num_stages=1,
-        )
+        if sel_mode == "legacy":
+            lps_sel = _split(nb, 4, 32)
+            _rowmax_log2_direct_kernel[(h * cur_c, triton.cdiv(nb, lps_sel))](
+                q_c, MU, G, LZ, SEL, SG, row_start, n_orig, nb, lps_sel,
+                BATCH_CENTERS_PER_HEAD=cur_c, T=group * tile, D=d, BN=32,
+                num_warps=4, num_stages=1,
+            )
+        else:
+            _sel_norm_log2_kernel[(h * cur_c,)](
+                q_c, MU, G, LZ, SEL, SG, row_start, n_orig, nb, sel_peak_weight,
+                BATCH_CENTERS_PER_HEAD=cur_c, T=group * tile, D=d, BN=64,
+                USE_MASS=int(sel_mode == "mass"), num_warps=4, num_stages=2,
+            )
 
         torch.topk(SEL, kx, dim=-1, sorted=False, out=(TOPV, TOPI))
         IDX.copy_(TOPI)
@@ -960,6 +1041,8 @@ def flat_fp8_leaf_bthd(
                 stats_quant=cfg["stats_quant"],
                 stats_bt=cfg["stats_bt"],
                 stats_bl=cfg["stats_bl"],
+                sel_mode=cfg["sel_mode"],
+                sel_peak_weight=cfg["sel_peak_weight"],
                 stages=cfg["tile_stages"],
                 warps=cfg["tile_warps"],
                 ws=ws,
@@ -974,7 +1057,7 @@ def flat_fp8_leaf_bthd(
 
     if observer is not None:
         observer("htrc_flat_fp8_leaf_dispatch", {
-            "backend": "htrc_flat_fp8_leaf_v2",
+            "backend": "htrc_flat_fp8_leaf_v3",
             "heads": h_total,
             "tokens": seq_len,
             "leaf": cfg["leaf"],
@@ -982,6 +1065,8 @@ def flat_fp8_leaf_bthd(
             "exact_keys": cfg["exact_keys"],
             "fp8_pv": cfg["fp8_pv"],
             "stats_quant": cfg["stats_quant"],
+            "sel_mode": cfg["sel_mode"],
+            "sel_peak_weight": cfg["sel_peak_weight"],
             "win_tiles": cfg["win_tiles"],
             "tile_warps": cfg["tile_warps"],
             "tile_stages": cfg["tile_stages"],

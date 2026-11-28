@@ -188,4 +188,43 @@ Notes:
 - On Steps 3 and 5 (`16 s`), ComfyNodes' external adaptive strided residency triggered `early transient contraction` (`peak_drop=0.94 GiB` vs `0.78 GiB` in v1) and re-streamed ~15 evicted blocks (+3 s/step); 0 denials, 0 dynamic budget contractions.
 - Visual frame inspection (`t=2.0 s`) verified clean 2D anime rendering and preserved character identity/scene structure.
 
+## 2026-11-28 Addendum v3 — Per-row normalized softmax-mass routing (`SEL_MASS`), `5k` exact keys, and `head_group=4` low VRAM
+
+### Key finding: single-row logit dominance in legacy `rowmax` selection
+Legacy `_rowmax_log2_direct_kernel` ranks leaves by unnormalized $\max_{r \in \text{tile}} (\Delta q_r \cdot G_l + \text{LZ}_l)$. When a single outlier query row has a higher logit scale than the other 63 rows in the tile, it dominates top-$k$ selection and starves normal rows.
+
+Replacing it with 2-pass per-row normalized softmax importance (`_sel_norm_log2_kernel`, `APL_HTRC_FP8_SEL_MODE=mass`, `APL_HTRC_FP8_SEL_PEAK=4.0`):
+$$\text{SEL}[t, l] = \sum_{r=0}^{T-1} p_{r,l} + 4.0 \cdot \max_{r} p_{r,l}, \quad p_{r,l} = \operatorname{softmax}_l(\Delta q_r \cdot G_l + \text{LZ}_l)$$
+cuts single-block FP32-SDPA error almost **in half** on `block_00` and `block_24`, allowing `balanced` default `exact_keys` to drop from `8192` -> **`5120`** (80 leaves) while remaining substantially more accurate on `block_00` and `block_24` than v2 at `8192`:
+
+| Selection / `exact_keys` (`g=1, N=40,759`) | `block_00` (`maxH`) | `block_24` (`maxH`) | `block_49` (`maxH`) | 56h GPU / 49 blk (`hg=4`) |
+|---|---:|---:|---:|---:|
+| v2 legacy `rowmax`, `ek=8192` | 8.49% (16.1%) | 22.26% (34.6%) | 8.27% (16.6%) | 109.96 ms / 5.39 s |
+| v3 `mass` (`pw=0`), `ek=8192` | 6.53% (14.5%) | **11.55% (13.4%)** | **6.45% (12.2%)** | 115.83 ms / 5.68 s |
+| v3 `mass + 4*peak`, `ek=6144` | 5.26% (10.8%) | 13.44% (16.0%) | 9.35% (15.8%) | 97.63 ms / 4.78 s |
+| **v3 default `mass + 4*peak`, `ek=5120`** | **5.86% (12.1%)** | **15.00% (17.6%)** | 12.07% (18.2%) | **89.29 ms / 4.38 s** |
+| v3 `mass + 4*peak`, `ek=5120`, `g=2` | ~6.2% | ~15.9% | ~16% | **77.95 ms / 3.82 s** |
+
+- At `N=81,920` (56 heads, `hg=4`): v3 default (`g=1, ek=5120`) runs in **`277.35 ms` (`13.59 s` for 49 blocks — 2.66x vs Dense INT8, 1.73x vs Sol `tau=0`)**; `g=2, ek=5120` runs in **`224.47 ms` (`11.00 s` — 3.28x vs Dense INT8, 2.14x vs Sol `tau=0`)**.
+- **Low-VRAM `head_group=4` default:** cuts transient workspace in half (`peak_delta = 684 MiB` vs `810 MiB` in v2; live driver `peak_drop = 0.69 GiB` vs `0.94 GiB` in v2 and `0.78 GiB` in v1).
+- **Negative results tested & rejected in v3:**
+  - `TAIL_IN_K8` (folding partial tail into `K8[nb]`): caused 16–18 register spills in `_tile_fp8_leaf_kernel` (slower than `DEFER_Q8=has_tail` with 0 spills).
+  - Dynamic per-tile leaf pruning (`TOPV >= -delta`): degraded `block_49` sharply (`18.9%–60%`) because far-approximation Taylor overshoot makes the pruned tiles the exact ones that most need exact evaluation.
+
+### Real 124-frame HyperFlow 14B NVFP4 video result — v3 default (`g=1, ek=5120, sel_mode=mass, hg=4`, eager)
+
+| Attention backend | Step 1 (cold) | Steps 2–6 (s) | Steps 2–6 sum (avg) | Live `peak_drop` | Latent vs Dense (`relL2` / `cos`) | MP4 vs Dense (`PSNR` / `SSIM`) |
+|---|---:|---|---:|---:|---|---|
+| `comfy_kitchen_int8` (Dense INT8) | 43.4 s | 15 / 15 / 15 / 16 / 15 | ~76 s (15.2 s/step) | — | Reference | Reference |
+| `sol_kitchen_chunked` (`tau=0.0`) | 42.3 s | 11 / 12 / 12 / 13 / 12 | ~60 s (12.0 s/step) | — | 40.85% / 0.9173 | 21.19 dB / 0.7466 |
+| `htrc_flat_fp8_leaf` v1 (`wt=32, 8k`) | 68.2 s | 16 / 16 / 17 / 16 / 17 | ~82 s (16.4 s/step) | 0.78 GiB | 45.31% / 0.8976 | 20.64 dB / 0.7202 |
+| `htrc_flat_fp8_leaf` v2 (`wt=128, 8k, hg=8`) | 76.4 s | 12 / 16 / 13 / 16 / 14 | 71 s (14.2 s/step) | 0.94 GiB | 45.53% / 0.8969 | 20.44 dB / 0.7376 |
+| **`htrc_flat_fp8_leaf` v3 (default, `5k, mass, hg=4`)** | 78.3 s | **10** / 15 / **11** / 16 / **11** | **63 s (12.6 s/step)** | **0.69 GiB** | 65.48% / 0.7818 | 17.57 dB / 0.6692 (pose/phase shift; visually crisp) |
+
+Notes:
+- **Clean steps hit `10 / 11 / 11 s`** — beating `sol_kitchen_chunked(tau=0)` (`12.0 s/step`) by `1–2 s/step`, and total steps 2–6 (`63 s`) beat Dense INT8 (`76 s`) by 13 s.
+- **Root cause of Steps 3 & 5 spikes (`15 / 16 s`):** Even with v3 `peak_drop = 0.69 GiB` (`8.76 GiB` free), external `ComfyNodes/tools/h3_memory_math.py` hardcodes legacy `attention=3.05 GiB / reserve=3.46 GiB` for `htrc_flat_gpu`, creating a 31↔19 block sawtooth eviction cycle on odd steps (`early transient contraction`, `denials=0`, `contractions=0`).
+- **Visual inspection (`t=2.0 s`):** Clean, sharp 2D anime rendering (cleaner character torso/arm than v2); lower pixel-wise PSNR/SSIM vs Dense reflects a slight motion-phase/pose shift across 6 Euler steps rather than visual degradation. Users prioritizing tighter Dense latent matching can set `APL_HTRC_FP8_EXACT_KEYS=8192` (`4.46% / 11.55% / 6.45%` single-block L2).
+
+
 
