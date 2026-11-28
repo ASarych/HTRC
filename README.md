@@ -52,7 +52,11 @@ Verified RTX 5070 Ti (SM120, 16 GiB) measurements on MiniMax-H3 (56 heads, 49 bl
   - `htrc_flat_fp8_leaf` v3 (`ek=5120, mass` selection, `hg=4`): **`10/15/11/16/11 s`** (**63 s**, 12.6 s/step; clean steps **`10–11 s/step`**, faster than `sol_attn(tau=0)`).
 - **Long-context 56-head GPU scaling (`N=81,920` tokens, 49 blocks):**
   - Dense INT8: `36.1 s` | `sol_attn(tau=0)`: `23.5 s` | `htrc_flat_fp8_leaf` v3 (`g=1, ek=5120`): **`13.59 s`** (**2.66× vs Dense**, **1.73× vs Sol**) | `g=2, ek=5120`: **`11.00 s`** (**3.28× vs Dense**, **2.14× vs Sol**).
-- **Runtime tuning knobs:** `APL_HTRC_FLAT_DISPATCH=fp8_leaf`, `APL_HTRC_FP8_EXACT_KEYS` (default `5120`; set `8192` for tighter camera/Dense trajectory parity), `APL_HTRC_FP8_SEL_MODE` (`mass` | `rel` | `legacy`), `APL_HTRC_FP8_GROUP` (`1` | `2`), `APL_HTRC_FP8_HEAD_GROUP` (default `4`; increase to `14..28` on 80–192 GiB server GPUs).
+- **Real 260-frame (`1344×768`, `78,898` tokens, 10.83 s, 56 heads, 42 blocks, 8 steps) FastVideo FastH3 Trim (VSA-trained) video test on 16 GiB RTX 5070 Ti:**
+  - Native `vsa`: **denied on block 0** (`required=12.54 GiB > free=11.61 GiB` — cannot run 260 frames on 16 GiB VRAM).
+  - `htrc_flat_fp8_leaf` (1D order, `ek=5120`): `27.0 s/step` warm (`27/27/27/26/27/26/29 s`, `peak_drop=1.25 GiB`), visible 1D smear on VSA checkpoint.
+  - **`htrc_flat_fp8_leaf` + fused `4×4×4` 3D-cube permutation (`APL_HTRC_FP8_TILE3D=1`, +0.04 ms / 160 KB `int32` index, zero inverse-perm pass):** **`26.6 s/step` warm** (`27/27/27/26/27/26/26 s`, `290 s` end-to-end, `peak_drop=1.31 GiB`, 0 denials) with sharply restored 2D anime outlines, character faces, samurai armor, and smooth camera push-in.
+- **Runtime tuning knobs:** `APL_HTRC_FLAT_DISPATCH=fp8_leaf`, `APL_HTRC_FP8_TILE3D` (`1` default when H3 layout is supplied), `APL_HTRC_FP8_EXACT_KEYS` (default `5120`; set `8192` for tighter camera/Dense trajectory parity), `APL_HTRC_FP8_SEL_MODE` (`mass` | `rel` | `legacy`), `APL_HTRC_FP8_GROUP` (`1` | `2`), `APL_HTRC_FP8_HEAD_GROUP` (default `4`; increase to `14..28` on 80–192 GiB server GPUs).
 
 Full scaling tables, ablations, and negative results: [research/H3_FLAT_LEAF64_FP8_PV_SCALING_2026-11-28.md](research/H3_FLAT_LEAF64_FP8_PV_SCALING_2026-11-28.md).
 

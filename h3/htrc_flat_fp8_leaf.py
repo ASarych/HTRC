@@ -91,6 +91,7 @@ def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
     tile_stages = int(os.environ.get("APL_HTRC_FP8_TILE_STAGES", "2"))
     sel_mode = os.environ.get("APL_HTRC_FP8_SEL_MODE", "mass").strip().lower()
     sel_peak_weight = float(os.environ.get("APL_HTRC_FP8_SEL_PEAK", "4.0"))
+    tile3d = os.environ.get("APL_HTRC_FP8_TILE3D", "1").strip().lower() not in {"0", "false", "no", "off"}
     fp8_pv = os.environ.get("APL_HTRC_FP8_PV", "1").strip().lower() not in {"0", "false", "no", "off"}
     per_leaf_ks = os.environ.get(
         "APL_HTRC_FP8_PER_LEAF_KS", "1" if leaf >= 32 else "0"
@@ -123,6 +124,7 @@ def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
         "tile_stages": tile_stages,
         "sel_mode": sel_mode,
         "sel_peak_weight": sel_peak_weight,
+        "tile3d": tile3d,
         "fp8_pv": fp8_pv,
         "per_leaf_ks": per_leaf_ks,
         "stats_quant": stats_quant and fp8_pv,
@@ -135,11 +137,77 @@ def resolve_live_fp8_leaf_settings(mode: str = "balanced") -> dict[str, Any]:
     }
 
 
+_PERM_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def build_video_cube_perm(
+    layout: Any,
+    seq_len: int,
+    device: torch.device | str,
+    cube: tuple[int, int, int] = (4, 4, 4),
+) -> torch.Tensor | None:
+    """Build exact unpadded 4x4x4 3D-cube token bijection int32[seq_len] for H3 layout.
+
+    Places 4x4x4 video cubes first (aligned with LEAF=64 and T=64 tiles), followed
+    by all non-video segments (text, audio, references) in their original order.
+    Returns None if layout is absent or does not match seq_len.
+    """
+    if layout is None:
+        return None
+    sig = getattr(layout, "signature", None)
+    segs = getattr(layout, "segments", None)
+    l_seq = getattr(layout, "seq_len", None)
+    if sig is None or segs is None or l_seq != int(seq_len) or len(sig) < 4:
+        return None
+    key = (tuple(sig), tuple(segs), int(seq_len), str(device), tuple(cube))
+    cached = _PERM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    latent_t, latent_h, latent_w = int(sig[1]), int(sig[2]), int(sig[3])
+    if latent_t <= 0 or latent_h <= 0 or latent_w <= 0 or (latent_h % 2) or (latent_w % 2):
+        return None
+    grid = (latent_t, latent_h // 2, latent_w // 2)
+    video_parts: list[torch.Tensor] = []
+    other_parts: list[torch.Tensor] = []
+    ct, ch, cw = cube
+    for a, b, kind in segs:
+        a_i, b_i = int(a), int(b)
+        n = b_i - a_i
+        if n <= 0:
+            continue
+        if kind == "video":
+            if grid[0] * grid[1] * grid[2] != n:
+                return None
+            pt = ((grid[0] + ct - 1) // ct) * ct
+            ph = ((grid[1] + ch - 1) // ch) * ch
+            pw = ((grid[2] + cw - 1) // cw) * cw
+            padded = torch.full((pt, ph, pw), -1, dtype=torch.int32, device=device)
+            padded[:grid[0], :grid[1], :grid[2]] = torch.arange(a_i, b_i, dtype=torch.int32, device=device).view(*grid)
+            cubes = (
+                padded.view(pt // ct, ct, ph // ch, ch, pw // cw, cw)
+                .permute(0, 2, 4, 1, 3, 5)
+                .reshape(-1)
+            )
+            video_parts.append(cubes[cubes >= 0])
+        else:
+            other_parts.append(torch.arange(a_i, b_i, dtype=torch.int32, device=device))
+    if not video_parts:
+        return None
+    perm = torch.cat(video_parts + other_parts, dim=0).contiguous()
+    if int(perm.numel()) != int(seq_len):
+        return None
+    if len(_PERM_CACHE) >= 8:
+        _PERM_CACHE.pop(next(iter(_PERM_CACHE)))
+    _PERM_CACHE[key] = perm
+    return perm
+
+
 if triton is not None:
 
     @triton.jit
     def _quant_k_i8_pertoken_kernel(
-        KBF, K8, KS, H, NKEYS, K_STRIDE_H, D: tl.constexpr, BR: tl.constexpr
+        KBF, K8, KS, PERM, H, NKEYS, K_STRIDE_H,
+        D: tl.constexpr, BR: tl.constexpr, USE_PERM: tl.constexpr = 0,
     ):
         """Quantize first NKEYS tokens of each head from [H, N_total, D] -> [H, NKEYS, D]."""
         rr = tl.program_id(0) * BR + tl.arange(0, BR)
@@ -147,7 +215,8 @@ if triton is not None:
         active = rr < (H * NKEYS)
         h = rr // NKEYS
         s = rr % NKEYS
-        k = tl.load(KBF + (h * K_STRIDE_H + s)[:, None] * D + dd[None, :],
+        src_s = tl.load(PERM + s, mask=active, other=0) if USE_PERM else s
+        k = tl.load(KBF + (h * K_STRIDE_H + src_s)[:, None] * D + dd[None, :],
                     mask=active[:, None], other=0.0).to(tl.float32)
         scale = tl.maximum(tl.max(tl.abs(k), axis=1) * (1.0 / 127.0), 1.0e-20)
         x = tl.div_rn(k, scale[:, None])
@@ -162,17 +231,19 @@ if triton is not None:
 
     @triton.jit
     def _quant_k_i8_perleaf_kernel(
-        KBF, K8, KS_LEAF, H, NB, K_STRIDE_H, LEAF: tl.constexpr, D: tl.constexpr
+        KBF, K8, KS_LEAF, PERM, H, NB, K_STRIDE_H,
+        LEAF: tl.constexpr, D: tl.constexpr, USE_PERM: tl.constexpr = 0,
     ):
-        """Quantize each contiguous [LEAF, D] key block from [H, N_total, D] with one FP32 scale."""
+        """Quantize each contiguous [LEAF, D] key block (optionally via PERM) with one FP32 scale."""
         pid = tl.program_id(0)
         h = pid // NB
         l = pid % NB
         s = tl.arange(0, LEAF)
         d = tl.arange(0, D)
-        src_base = h * K_STRIDE_H + l * LEAF
+        tok = l * LEAF + s
+        src_tok = tl.load(PERM + tok) if USE_PERM else tok
         dst_base = (h * NB + l) * LEAF
-        k = tl.load(KBF + (src_base + s)[:, None] * D + d[None, :]).to(tl.float32)
+        k = tl.load(KBF + (h * K_STRIDE_H + src_tok)[:, None] * D + d[None, :]).to(tl.float32)
         sc = tl.maximum(tl.max(tl.abs(k)) * (1.0 / 127.0), 1.0e-20)
         x = tl.div_rn(k, sc)
         nearest = tl.inline_asm_elementwise(
@@ -229,33 +300,39 @@ if triton is not None:
         tl.store(SV + h * D + d, sv)
 
     @triton.jit
-    def _v_quant_fp8_kernel(V, VMEAN, SV, VF8, N, BR: tl.constexpr, D: tl.constexpr):
-        """Pass 2: quantize centered V [H, N, D] -> float8e4nv with per-channel SV [H, D]."""
+    def _v_quant_fp8_kernel(
+        V, VMEAN, SV, VF8, PERM, N,
+        BR: tl.constexpr, D: tl.constexpr, USE_PERM: tl.constexpr = 0,
+    ):
+        """Pass 2: quantize centered V [H, N, D] -> float8e4nv (optionally into PERM order)."""
         h = tl.program_id(0)
         b = tl.program_id(1)
         r = b * BR + tl.arange(0, BR)
         d = tl.arange(0, D)
         m = r < N
+        src_r = tl.load(PERM + r, mask=m, other=0) if USE_PERM else r
         vmean = tl.load(VMEAN + h * D + d)
         inv_sv = 1.0 / tl.load(SV + h * D + d)
-        off = (h * N + r)[:, None] * D + d[None, :]
-        x = tl.load(V + off, mask=m[:, None], other=0.0).to(tl.float32)
+        src_off = (h * N + src_r)[:, None] * D + d[None, :]
+        dst_off = (h * N + r)[:, None] * D + d[None, :]
+        x = tl.load(V + src_off, mask=m[:, None], other=0.0).to(tl.float32)
         q = tl.minimum(tl.maximum((x - vmean[None, :]) * inv_sv[None, :], -448.0), 448.0)
-        tl.store(VF8 + off, q.to(tl.float8e4nv), mask=m[:, None])
+        tl.store(VF8 + dst_off, q.to(tl.float8e4nv), mask=m[:, None])
 
     @triton.jit
     def _mu_window_kernel(
-        Q, MU, row_start, n_orig, cur_c,
-        GROUP_ROWS: tl.constexpr, D: tl.constexpr,
+        Q, MU, PERM, row_start, n_orig, cur_c,
+        GROUP_ROWS: tl.constexpr, D: tl.constexpr, USE_PERM: tl.constexpr = 0,
     ):
-        """Zero-copy exact query-center mean directly from [H, n_orig, D] Q."""
+        """Zero-copy exact query-center mean directly from [H, n_orig, D] Q (optionally via PERM)."""
         h = tl.program_id(0)
         c = tl.program_id(1)
         base_r = row_start + c * GROUP_ROWS
         r = base_r + tl.arange(0, GROUP_ROWS)
         d = tl.arange(0, D)
         m = r < n_orig
-        x = tl.load(Q + (h * n_orig + r)[:, None] * D + d[None, :], mask=m[:, None], other=0.0).to(tl.float32)
+        src_r = tl.load(PERM + r, mask=m, other=0) if USE_PERM else r
+        x = tl.load(Q + (h * n_orig + src_r)[:, None] * D + d[None, :], mask=m[:, None], other=0.0).to(tl.float32)
         cnt = tl.maximum(tl.minimum(n_orig - base_r, GROUP_ROWS), 1)
         tl.store(MU + (h * cur_c + c) * D + d, tl.sum(x, axis=0) / cnt)
 
@@ -384,9 +461,10 @@ if triton is not None:
 
     @triton.jit
     def _rowmax_log2_direct_kernel(
-        Q, MU, G, LZ, SEL, SG, row_start, n_orig, nb, lps,
+        Q, MU, G, LZ, SEL, SG, PERM, row_start, n_orig, nb, lps,
         BATCH_CENTERS_PER_HEAD: tl.constexpr,
         T: tl.constexpr, D: tl.constexpr, BN: tl.constexpr,
+        USE_PERM: tl.constexpr = 0,
     ):
         """Zero-copy base-2 aligned rowmax selector reading directly from [H, n_orig, D] Q."""
         t = tl.program_id(0)
@@ -395,9 +473,10 @@ if triton is not None:
         local_c = t % BATCH_CENTERS_PER_HEAD
         row = row_start + local_c * T + tl.arange(0, T)
         rm = row < n_orig
+        src_row = tl.load(PERM + row, mask=rm, other=0) if USE_PERM else row
         d = tl.arange(0, D)
 
-        q = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        q = tl.load(Q + (head * n_orig + src_row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         mu = tl.load(MU + t * D + d)
         dq = tl.where(rm[:, None], q - mu[None, :], 0.0)
         sdq = tl.maximum(tl.max(tl.abs(dq), axis=1) * (1.0 / 127.0), 1.0e-20)
@@ -419,10 +498,10 @@ if triton is not None:
 
     @triton.jit
     def _sel_norm_log2_kernel(
-        Q, MU, G, LZ, SEL, SG, row_start, n_orig, nb, peak_weight,
+        Q, MU, G, LZ, SEL, SG, PERM, row_start, n_orig, nb, peak_weight,
         BATCH_CENTERS_PER_HEAD: tl.constexpr,
         T: tl.constexpr, D: tl.constexpr, BN: tl.constexpr,
-        USE_MASS: tl.constexpr = 1,
+        USE_MASS: tl.constexpr = 1, USE_PERM: tl.constexpr = 0,
     ):
         """Per-row normalized leaf importance kernel (eliminates single-row logit dominance).
 
@@ -435,9 +514,10 @@ if triton is not None:
         local_c = t % BATCH_CENTERS_PER_HEAD
         row = row_start + local_c * T + tl.arange(0, T)
         rm = row < n_orig
+        src_row = tl.load(PERM + row, mask=rm, other=0) if USE_PERM else row
         d = tl.arange(0, D)
 
-        q = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        q = tl.load(Q + (head * n_orig + src_row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         mu = tl.load(MU + t * D + d)
         dq = tl.where(rm[:, None], q - mu[None, :], 0.0)
         sdq = tl.maximum(tl.max(tl.abs(dq), axis=1) * (1.0 / 127.0), 1.0e-20)
@@ -483,7 +563,7 @@ if triton is not None:
 
     @triton.jit
     def _tile_fp8_leaf_kernel(
-        Q, MU, G, LZ, VB, EXCL, IDX, K8, V, KBF, PM, PL, PACC, OUT, SG, KS,
+        Q, MU, G, LZ, VB, EXCL, IDX, K8, V, KBF, PM, PL, PACC, OUT, SG, KS, PERM,
         row_start, n_orig, nb, kx, lps, eps, nkeys, ntail, scale,
         out_stride_row, out_head_offset,
         T: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, BN_NEAR: tl.constexpr,
@@ -497,11 +577,12 @@ if triton is not None:
         OUT_BTHD: tl.constexpr = 0,
         HAS_TAIL: tl.constexpr = 0,
         DEFER_Q8: tl.constexpr = 1,
+        USE_PERM: tl.constexpr = 0,
         SV=None, VMEAN=None,
     ):
-        """v2 HTRC Flat Tile kernel:
-        - Zero-copy strided Q read directly from [H, n_orig, D]
-        - Direct strided write into [n_orig, H_total, D] BTHD (or [H, n_orig, D] HND)
+        """v2/v3 HTRC Flat Tile kernel with optional fused 3D-cube token permutation:
+        - Zero-copy strided Q read directly from [H, n_orig, D] (via PERM when USE_PERM=1)
+        - Direct strided scatter-write into [n_orig, H_total, D] BTHD (zero inverse-perm pass!)
         - Disjoint dq8 / q8 live ranges (DEFER_Q8) + deferred V load (keeps SMEM < 50 KB
           so SM120 runs 2 CTAs/SM even with HAS_TAIL=1)
         - Zero-in-loop-dequant FP8 e4m3 PV and contiguous LEAF==BN_NEAR scalar IDX blocks
@@ -517,11 +598,12 @@ if triton is not None:
         r = tl.arange(0, T)
         row = row_start + local_t * T + r
         rm = row < n_orig
+        src_row = tl.load(PERM + row, mask=rm, other=0) if USE_PERM else row
         d = tl.arange(0, D)
 
         # Quantize dq8 for far loop; optionally defer q8 until after far loop so
         # dq8 and q8 never overlap in SMEM/registers (halves SMEM pressure on SM120).
-        q_in = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        q_in = tl.load(Q + (head * n_orig + src_row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         mu = tl.load(MU + gt * D + d)
         dq = q_in - mu[None, :]
 
@@ -565,7 +647,7 @@ if triton is not None:
             m_i = m_new
 
         if DEFER_Q8:
-            q_in2 = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+            q_in2 = tl.load(Q + (head * n_orig + src_row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
             sq = tl.maximum(tl.max(tl.abs(q_in2), axis=1) * (1.0 / 127.0), 1.0e-20)
             xq = q_in2 / sq[:, None]
             q8 = tl.minimum(tl.maximum(tl.where(xq >= 0, xq + 0.5, xq - 0.5), -127.0), 127.0).to(tl.int8)
@@ -631,8 +713,9 @@ if triton is not None:
             jt = tl.arange(0, 64)
             jtm = (jt < ntail) & (sp == ns - 1)
             tok_t = nkeys + jt
-            q_bf = tl.load(Q + (head * n_orig + row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0)
-            tk_bf = tl.load(KBF + (v_base + tok_t)[:, None] * D + d[None, :], mask=jtm[:, None], other=0.0)
+            src_tok_t = tl.load(PERM + tok_t, mask=jtm, other=0) if USE_PERM else tok_t
+            q_bf = tl.load(Q + (head * n_orig + src_row)[:, None] * D + d[None, :], mask=rm[:, None], other=0.0)
+            tk_bf = tl.load(KBF + (v_base + src_tok_t)[:, None] * D + d[None, :], mask=jtm[:, None], other=0.0)
             sc_t = tl.dot(q_bf, tl.trans(tk_bf)) * (scale * 1.4426950408889634)
             sc_t = tl.where(jtm[None, :], sc_t, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(sc_t, axis=1))
@@ -656,13 +739,13 @@ if triton is not None:
                 out = out * (sv[None, :] * (1.0 / 448.0)) + vm[None, :]
             if OUT_BTHD:
                 tl.store(
-                    OUT + row[:, None] * out_stride_row + (out_head_offset + head) * D + d[None, :],
+                    OUT + src_row[:, None] * out_stride_row + (out_head_offset + head) * D + d[None, :],
                     out.to(OUT.dtype.element_ty),
                     mask=rm[:, None],
                 )
             else:
                 tl.store(
-                    OUT + (head * n_orig + row)[:, None] * D + d[None, :],
+                    OUT + (head * n_orig + src_row)[:, None] * D + d[None, :],
                     out.to(OUT.dtype.element_ty),
                     mask=rm[:, None],
                 )
@@ -674,9 +757,10 @@ if triton is not None:
 
     @triton.jit
     def _merge_exp2_fp8_kernel(
-        PM, PL, PACC, OUT, row_start, n_orig, out_stride_row, out_head_offset,
+        PM, PL, PACC, OUT, PERM, row_start, n_orig, out_stride_row, out_head_offset,
         NS: tl.constexpr, T: tl.constexpr, D: tl.constexpr,
         FP8_PV: tl.constexpr = 1, OUT_BTHD: tl.constexpr = 0,
+        USE_PERM: tl.constexpr = 0,
         SV=None, VMEAN=None, BATCH_TILES_PER_HEAD: tl.constexpr = 1,
     ):
         t = tl.program_id(0)
@@ -685,6 +769,7 @@ if triton is not None:
         r = tl.arange(0, T)
         row = row_start + local_t * T + r
         rm = row < n_orig
+        src_row = tl.load(PERM + row, mask=rm, other=0) if USE_PERM else row
         d = tl.arange(0, D)
         mm = tl.full((T,), float("-inf"), tl.float32)
         for si in tl.static_range(0, NS):
@@ -703,13 +788,13 @@ if triton is not None:
             out = out * (sv[None, :] * (1.0 / 448.0)) + vm[None, :]
         if OUT_BTHD:
             tl.store(
-                OUT + row[:, None] * out_stride_row + (out_head_offset + head) * D + d[None, :],
+                OUT + src_row[:, None] * out_stride_row + (out_head_offset + head) * D + d[None, :],
                 out.to(OUT.dtype.element_ty),
                 mask=rm[:, None],
             )
         else:
             tl.store(
-                OUT + (head * n_orig + row)[:, None] * D + d[None, :],
+                OUT + (head * n_orig + src_row)[:, None] * D + d[None, :],
                 out.to(OUT.dtype.element_ty),
                 mask=rm[:, None],
             )
@@ -720,11 +805,12 @@ def quantize_v_fp8_smoothed(
     *,
     chunk: int = 256,
     buffers: dict[str, torch.Tensor] | None = None,
+    token_perm: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused 2-pass Triton V-smoothing + per-channel float8_e4m3fn quantization.
 
-    Quantizes ALL N tokens (including any trailing partial-leaf tokens) so main
-    and tail tokens share identical per-channel scale and mean.
+    Quantizes ALL N tokens (optionally gathering into token_perm order in Pass 2)
+    so main and tail tokens share identical per-channel scale and mean.
     Returns (v_fp8 [H, N, D], sv [H, D] fp32, vmean [H, D] fp32).
     """
     _require_triton()
@@ -757,8 +843,10 @@ def quantize_v_fp8_smoothed(
     _v_reduce_stats_kernel[(h,)](
         psum, pmax, pmin, vmean, sv, n, nchunks, BLOCK_C=64, D=d, num_warps=4
     )
+    use_perm = int(token_perm is not None)
+    perm_arg = token_perm if token_perm is not None else vmean
     _v_quant_fp8_kernel[(h, triton.cdiv(n, 64))](
-        v_c, vmean, sv, vf8, n, BR=64, D=d, num_warps=4
+        v_c, vmean, sv, vf8, perm_arg, n, BR=64, D=d, USE_PERM=use_perm, num_warps=4
     )
     return vf8, sv, vmean
 
@@ -787,6 +875,7 @@ def flat_fp8_leaf_attention(
     meta_out: dict[str, Any] | None = None,
     out_bthd: torch.Tensor | None = None,
     out_head_offset: int = 0,
+    token_perm: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Opt-in multi-head HTRC Flat attention over [H, N, 128] BF16 CUDA tensors.
 
@@ -840,20 +929,30 @@ def flat_fp8_leaf_attention(
             ws[name] = b
         return b
 
+    use_perm = int(token_perm is not None and fp8_pv)
+    if use_perm:
+        perm_buf = token_perm.to(device=dev, dtype=torch.int32).contiguous()
+        if int(perm_buf.numel()) != n_orig:
+            raise ValueError(f"token_perm length {perm_buf.numel()} != n_orig {n_orig}")
+    else:
+        perm_buf = None
+
     k8 = _buf("k8", (h, nkeys, d), torch.int8)
     ks = _buf("ks", (h, nb if per_leaf_ks else nkeys), torch.float32)
+    perm_arg = perm_buf if perm_buf is not None else ks
     if per_leaf_ks:
         _quant_k_i8_perleaf_kernel[(h * nb,)](
-            k_c, k8, ks, h, nb, n_orig, LEAF=leaf, D=d, num_warps=4
+            k_c, k8, ks, perm_arg, h, nb, n_orig,
+            LEAF=leaf, D=d, USE_PERM=use_perm, num_warps=4,
         )
     else:
         _quant_k_i8_pertoken_kernel[(triton.cdiv(h * nkeys, 8),)](
-            k_c, k8.view(h * nkeys, d), ks.view(h * nkeys),
-            h, nkeys, n_orig, D=d, BR=8, num_warps=4,
+            k_c, k8.view(h * nkeys, d), ks.view(h * nkeys), perm_arg,
+            h, nkeys, n_orig, D=d, BR=8, USE_PERM=use_perm, num_warps=4,
         )
 
     if fp8_pv:
-        v_f8, sv, vmean = quantize_v_fp8_smoothed(v_c, buffers=ws)
+        v_f8, sv, vmean = quantize_v_fp8_smoothed(v_c, buffers=ws, token_perm=perm_buf)
     else:
         v_f8 = sv = vmean = None
 
@@ -906,7 +1005,8 @@ def flat_fp8_leaf_attention(
         EXCL = EXCL_ws[:h * cur_c]
 
         _mu_window_kernel[(h, cur_c)](
-            q_c, MU, row_start, n_orig, cur_c, GROUP_ROWS=group * tile, D=d, num_warps=4
+            q_c, MU, perm_arg, row_start, n_orig, cur_c,
+            GROUP_ROWS=group * tile, D=d, USE_PERM=use_perm, num_warps=4,
         )
 
         blocks = math.ceil(cur_c / stats_bt)
@@ -937,15 +1037,16 @@ def flat_fp8_leaf_attention(
         if sel_mode == "legacy":
             lps_sel = _split(nb, 4, 32)
             _rowmax_log2_direct_kernel[(h * cur_c, triton.cdiv(nb, lps_sel))](
-                q_c, MU, G, LZ, SEL, SG, row_start, n_orig, nb, lps_sel,
+                q_c, MU, G, LZ, SEL, SG, perm_arg, row_start, n_orig, nb, lps_sel,
                 BATCH_CENTERS_PER_HEAD=cur_c, T=group * tile, D=d, BN=32,
-                num_warps=4, num_stages=1,
+                USE_PERM=use_perm, num_warps=4, num_stages=1,
             )
         else:
             _sel_norm_log2_kernel[(h * cur_c,)](
-                q_c, MU, G, LZ, SEL, SG, row_start, n_orig, nb, sel_peak_weight,
+                q_c, MU, G, LZ, SEL, SG, perm_arg, row_start, n_orig, nb, sel_peak_weight,
                 BATCH_CENTERS_PER_HEAD=cur_c, T=group * tile, D=d, BN=64,
-                USE_MASS=int(sel_mode == "mass"), num_warps=4, num_stages=2,
+                USE_MASS=int(sel_mode == "mass"), USE_PERM=use_perm,
+                num_warps=4, num_stages=2,
             )
 
         torch.topk(SEL, kx, dim=-1, sorted=False, out=(TOPV, TOPI))
@@ -965,14 +1066,14 @@ def flat_fp8_leaf_attention(
             (PL_ws if direct_out else PL_ws[:h * cur_t]),
             (PACC_ws if direct_out else PACC_ws[:h * cur_t]),
             out_target,
-            SG, (ks.view(h * nb) if per_leaf_ks else ks.view(h * nkeys)),
+            SG, (ks.view(h * nb) if per_leaf_ks else ks.view(h * nkeys)), perm_arg,
             row_start, n_orig, nb, kx, lps, eps, nkeys, ntail, scale,
             out_stride_row, out_head_offset,
             T=tile, D=d, BN=bn, BN_NEAR=bn_near, LEAF=leaf, GR=group,
             BATCH_TILES_PER_HEAD=cur_t, BATCH_K8_ROWS=nkeys, BATCH_V_ROWS=n_orig,
             PER_LEAF_KS=int(per_leaf_ks), FP8_PV=int(fp8_pv),
             DIRECT_OUT=int(direct_out), OUT_BTHD=out_is_bthd, HAS_TAIL=has_tail,
-            DEFER_Q8=has_tail,
+            DEFER_Q8=has_tail, USE_PERM=use_perm,
             SV=(sv if fp8_pv else LZ), VMEAN=(vmean if fp8_pv else LZ),
             num_warps=warps, num_stages=stages,
         )
@@ -982,8 +1083,9 @@ def flat_fp8_leaf_attention(
         if not direct_out:
             _merge_exp2_fp8_kernel[(h * cur_t,)](
                 PM_ws[:h * cur_t], PL_ws[:h * cur_t], PACC_ws[:h * cur_t],
-                out_target, row_start, n_orig, out_stride_row, out_head_offset,
+                out_target, perm_arg, row_start, n_orig, out_stride_row, out_head_offset,
                 NS=splits, T=tile, D=d, FP8_PV=int(fp8_pv), OUT_BTHD=out_is_bthd,
+                USE_PERM=use_perm,
                 SV=(sv if fp8_pv else LZ), VMEAN=(vmean if fp8_pv else LZ),
                 BATCH_TILES_PER_HEAD=cur_t, num_warps=4,
             )
@@ -1000,6 +1102,7 @@ def flat_fp8_leaf_bthd(
     heads: int,
     mode: str = "balanced",
     observer=None,
+    layout=None,
 ) -> torch.Tensor:
     """Live H3 adapter entrypoint: BHSD [1, H, S, 128] -> BTHD [1, S, H, 128].
 
@@ -1020,6 +1123,11 @@ def flat_fp8_leaf_bthd(
 
     cfg = resolve_live_fp8_leaf_settings(mode)
     dev = q.device
+    token_perm = (
+        build_video_cube_perm(layout, seq_len, dev)
+        if (cfg["tile3d"] and cfg["fp8_pv"] and layout is not None)
+        else None
+    )
     out = torch.empty((seq_len, h_total, dim), device=dev, dtype=q.dtype)
     t0 = time.perf_counter()
     ws: dict[str, torch.Tensor] = {}
@@ -1048,6 +1156,7 @@ def flat_fp8_leaf_bthd(
                 ws=ws,
                 out_bthd=out,
                 out_head_offset=begin,
+                token_perm=token_perm,
             )
     except BaseException:
         del out

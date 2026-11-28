@@ -234,6 +234,18 @@ Training-free Triton kernel optimization is now close to hardware saturation; **
 1. Implement a differentiable HTRC backward pass (straight-through top-$k$ routing with exact-leaf + far-cumulant `(G, VB, LZ)` gradients reaching `W_q` and `W_k`, followed by a Triton backward kernel for $O(N)$ long-context training).
 2. Fine-tune under `LEAF=64` with `exact_keys=2048–4096` and `group=2` to sharpen leaf distributions, eliminate temporal/camera drift, and target `~8.5–9.0 s/step` on 124 frames (`~5–6x` over Dense INT8 at `82k+` tokens).
 
+## 2026-11-28 Addendum v4 — Fused `4×4×4` 3D-cube permutation & real 260-frame (`78,898`-token) FastH3 Trim test
+
+Added zero-copy fused 3D-cube permutation (`build_video_cube_perm`, `USE_PERM=1`, `APL_HTRC_FP8_TILE3D=1`) directly inside `_quant_k_i8_*`, `_v_quant_fp8_kernel`, `_mu_window_kernel`, `_sel_norm_log2_kernel`, and `_tile_fp8_leaf_kernel` (scattering output directly back to original row indices — zero extra tensor copies, zero inverse-permutation pass, only `int32[N]` = 160–315 KB index table).
+
+- **Fused vs explicit gather+scatter parity (`N=40,759`):** `0.000996%` relL2; speed overhead `+0.04 ms` (`5.94 -> 5.98 ms` at `H=4`, <0.7%).
+- **Late temporal block (`block_49`, `ek=5120`):** 3D `4×4×4` cube grouping cut error from `12.07%` (1D) -> **`7.57%`** (3D, beating 1D `ek=8192`'s `8.27%`).
+- **Real 260-frame (`1344×768`, `78,898` tokens, 10.83 s, 56 heads, 42 blocks, 8 steps `res_multistep`) test on `fastvideo_fasth3_trim_8step_nvfp4.safetensors` (VSA-trained checkpoint) on RTX 5070 Ti 16 GiB:**
+  - **Native `vsa`:** failed block-0 VRAM admission (`required=12.54 GiB > free=11.61 GiB`) — cannot run 260 frames on 16 GiB.
+  - **HTRC `fp8_leaf` 1D (`ek=5120, hg=4`):** Steps 2–8 = `27/27/27/26/27/26/29 s` (**`27.0 s/step`**, `peak_drop=1.25 GiB`, 0 denials); visually smeared faces/armor due to 1D leaves slicing across VSA's 3D `4×4×4` blocks.
+  - **HTRC `fp8_leaf` 3D `4×4×4` (`ek=5120, hg=4`):** Steps 2–8 = **`27/27/27/26/27/26/26 s`** (**`26.6 s/step`**, `290 s` total, `peak_drop=1.31 GiB`, 0 denials); crisp 2D anime outlines, character faces, samurai armor, and smooth camera motion across 10.83 s (decoded via Causal VAE).
+
+
 
 
 

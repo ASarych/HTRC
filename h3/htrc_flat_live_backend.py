@@ -53,7 +53,7 @@ def flat_attention_bthd(
     q, k, v, *, heads, mode="balanced", tiles=16,
     budget_mib=1024, reserve_mib=256, workspace=True,
     observer=None, query_staging="gather", kv_staging="gather",
-    dispatch=None,
+    dispatch=None, layout=None,
 ):
     """Return the actual [1,S,H,128] BF16/FP16 Flat attention output.
 
@@ -80,7 +80,7 @@ def flat_attention_bthd(
     if choice == "fp8_leaf":
         from . import htrc_flat_fp8_leaf as fp8_leaf
         return fp8_leaf.flat_fp8_leaf_bthd(
-            q,k,v,heads=heads,mode=mode,observer=observer,
+            q,k,v,heads=heads,mode=mode,observer=observer,layout=layout,
         )
     cap=shared.capture_from_bhsd(q,k,v,int(heads))
     s=int(cap["q_qhd"].shape[0])

@@ -140,6 +140,42 @@ class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
         self.assertGreater(mass_sel[2], mass_sel[1])
         self.assertGreater(mass_sel[0], mass_sel[1])
 
+    def test_build_video_cube_perm_bijection_and_attention_invariance(self):
+        """4x4x4 video cube permutation is an exact bijection and preserves exact attention."""
+        import types
+        import torch
+
+        # Video grid (5, 6, 8) = 240 tokens + 19 prefix text tokens = 259 total (unaligned)
+        layout = types.SimpleNamespace(
+            seq_len=259,
+            signature=(19, 5, 12, 16, 0),
+            segments=[(0, 19, "text"), (19, 259, "video")],
+        )
+        perm = fp8_leaf.build_video_cube_perm(layout, 259, "cpu")
+        self.assertIsNotNone(perm)
+        self.assertEqual(tuple(perm.shape), (259,))
+        self.assertTrue(torch.equal(torch.sort(perm).values, torch.arange(259, dtype=torch.int32)))
+        # First 240 slots are video tokens [19..258], last 19 slots are text [0..18]
+        self.assertGreaterEqual(int(perm[:240].min()), 19)
+        self.assertTrue(torch.equal(perm[240:], torch.arange(19, dtype=torch.int32)))
+
+        # Verify exact attention invariance under perm gather + scatter back
+        rng = np.random.default_rng(2026112803)
+        q = rng.normal(size=(259, 16))
+        k = rng.normal(size=(259, 16))
+        v = rng.normal(size=(259, 16))
+        def exact_attn(qq, kk, vv):
+            s = (qq @ kk.T) / math.sqrt(16)
+            s -= s.max(axis=-1, keepdims=True)
+            p = np.exp(s); p /= p.sum(axis=-1, keepdims=True)
+            return p @ vv
+        ref = exact_attn(q, k, v)
+        p_np = perm.numpy()
+        y_perm = exact_attn(q[p_np], k[p_np], v[p_np])
+        y = np.empty_like(y_perm)
+        y[p_np] = y_perm
+        np.testing.assert_allclose(y, ref, rtol=1e-12, atol=1e-12)
+
     def test_resolve_live_settings_defaults_and_opt_in_dispatch(self):
         cfg = fp8_leaf.resolve_live_fp8_leaf_settings("balanced")
         self.assertEqual(cfg["leaf"], 64)
@@ -151,6 +187,7 @@ class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
         self.assertEqual(cfg["tile_stages"], 2)
         self.assertEqual(cfg["sel_mode"], "mass")
         self.assertEqual(cfg["sel_peak_weight"], 4.0)
+        self.assertTrue(cfg["tile3d"])
         self.assertTrue(cfg["fp8_pv"])
         self.assertTrue(cfg["stats_quant"])
         self.assertEqual(cfg["stats_bt"], 32)
