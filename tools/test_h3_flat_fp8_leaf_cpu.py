@@ -1,0 +1,102 @@
+"""CPU-only mathematical and contract tests for h3/htrc_flat_fp8_leaf.py."""
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from h3 import htrc_flat_fp8_leaf as fp8_leaf
+from tools import benchmark_h3_flat_fp8_leaf_scaling as bench
+
+
+class TestHTRCFlatFP8LeafCPU(unittest.TestCase):
+    def test_centered_absmax_identity_is_exact(self):
+        """max_t |v_t - mean| == max(max_t v_t - mean, mean - min_t v_t)."""
+        rng = np.random.default_rng(20261128)
+        v = rng.normal(loc=3.5, scale=2.0, size=(4, 1024, 128)).astype(np.float64)
+        v_mean = v.mean(axis=1)
+        direct_amax = np.abs(v - v_mean[:, None, :]).max(axis=1)
+        two_pass_amax = np.maximum(v.max(axis=1) - v_mean, v_mean - v.min(axis=1))
+        np.testing.assert_allclose(two_pass_amax, direct_amax, rtol=1e-12, atol=1e-12)
+
+    def test_v_smoothing_and_constant_448_scaling_softmax_invariance(self):
+        """Scaling probabilities by 448 and shifting V by v_mean cancels exactly."""
+        rng = np.random.default_rng(1128)
+        logits = rng.normal(size=(16, 128))
+        logits -= logits.max(axis=-1, keepdims=True)
+        p = np.exp(logits)
+        p /= p.sum(axis=-1, keepdims=True)
+        v = rng.normal(loc=-2.0, scale=1.5, size=(128, 32))
+
+        ref = p @ v
+        v_mean = v.mean(axis=0)
+        v_centered = v - v_mean[None, :]
+        sv = np.maximum(np.abs(v_centered).max(axis=0) / 448.0, 1e-20)
+        v_scaled = v_centered / sv[None, :]
+
+        # Simulate online accumulation with P*448 and single epilogue rescaling
+        acc = (p * 448.0) @ v_scaled
+        reconstructed = acc * (sv[None, :] / 448.0) + v_mean[None, :]
+        np.testing.assert_allclose(reconstructed, ref, rtol=1e-12, atol=1e-12)
+
+    def test_log2_exp2_matches_natural_softmax(self):
+        rng = np.random.default_rng(7)
+        q = rng.normal(size=(8, 16))
+        k = rng.normal(size=(64, 16))
+        scale = 1.0 / math.sqrt(16)
+        nat = (q @ k.T) * scale
+        nat -= nat.max(axis=-1, keepdims=True)
+        p_nat = np.exp(nat)
+        p_nat /= p_nat.sum(axis=-1, keepdims=True)
+
+        l2 = (q @ k.T) * (scale * fp8_leaf.LOG2E)
+        l2 -= l2.max(axis=-1, keepdims=True)
+        p_l2 = np.exp2(l2)
+        p_l2 /= p_l2.sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(p_l2, p_nat, rtol=1e-12, atol=1e-12)
+
+    def test_validate_config_contracts(self):
+        fp8_leaf.validate_config(leaf=64, group=1, splits=1, exact_keys=8192, dim=128)
+        fp8_leaf.validate_config(leaf=32, group=4, splits=1, exact_keys=8192, dim=128)
+        with self.assertRaises(ValueError):
+            fp8_leaf.validate_config(leaf=24, group=1, splits=1, exact_keys=8192, dim=128)
+        with self.assertRaises(ValueError):
+            fp8_leaf.validate_config(leaf=64, group=8, splits=1, exact_keys=8192, dim=128)
+        with self.assertRaises(ValueError):
+            fp8_leaf.validate_config(leaf=64, group=1, splits=0, exact_keys=8192, dim=128)
+        with self.assertRaises(ValueError):
+            fp8_leaf.validate_config(leaf=64, group=1, splits=1, exact_keys=100, dim=128)
+        with self.assertRaises(ValueError):
+            fp8_leaf.validate_config(leaf=64, group=1, splits=1, exact_keys=8192, dim=64)
+
+    def test_benchmark_default_is_plan_only_and_validates(self):
+        args = bench.parse_args([])
+        self.assertFalse(args.execute)
+        plan = bench.build_plan(args)
+        self.assertEqual(plan["status"], "PLANNED_ONLY")
+        self.assertEqual(plan["lengths"], [18688, 40704, 81920])
+        self.assertGreaterEqual(len(plan["configs"]), 6)
+
+    def test_default_production_triton_untouched(self):
+        """Ensure legacy htrc_flat_triton.py does not import the opt-in module."""
+        src = (ROOT / "h3" / "htrc_flat_triton.py").read_text(encoding="utf-8")
+        self.assertNotIn("htrc_flat_fp8_leaf", src)
+
+    def test_cli_plan_only_subprocess(self):
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "benchmark_h3_flat_fp8_leaf_scaling.py")],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('"status": "PLANNED_ONLY"', res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
