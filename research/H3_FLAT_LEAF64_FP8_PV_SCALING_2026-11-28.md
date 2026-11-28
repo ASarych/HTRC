@@ -245,6 +245,21 @@ Added zero-copy fused 3D-cube permutation (`build_video_cube_perm`, `USE_PERM=1`
   - **HTRC `fp8_leaf` 1D (`ek=5120, hg=4`):** Steps 2–8 = `27/27/27/26/27/26/29 s` (**`27.0 s/step`**, `peak_drop=1.25 GiB`, 0 denials); visually smeared faces/armor due to 1D leaves slicing across VSA's 3D `4×4×4` blocks.
   - **HTRC `fp8_leaf` 3D `4×4×4` (`ek=5120, hg=4`):** Steps 2–8 = **`27/27/27/26/27/26/26 s`** (**`26.6 s/step`**, `290 s` total, `peak_drop=1.31 GiB`, 0 denials); crisp 2D anime outlines, character faces, samurai armor, and smooth camera motion across 10.83 s (decoded via Causal VAE).
 
+## 2026-11-28 Addendum v5 — Real 124-frame (`40,756`-token) FastH3 Trim `-FirstFrame` (I2V) A/B vs Native VSA & High-Sigma Dense Warmup
+
+Direct apples-to-apples test on `fastvideo_fasth3_trim_8step_nvfp4.safetensors` (VSA-trained checkpoint, 56 heads, 42 blocks, 8 `res_multistep` steps, `1344×768`, 124 frames = `40,756` tokens, `seed=424242`, `-FirstFrame` = `APL_klein_quality_anime_safe20_seed20260911_00001_.png`, decoded identically via TensorRT VideoVAE from saved latents) on RTX 5070 Ti 16 GiB:
+
+| Attention mode | Total 8-step denoise | Warm steps 2–8 (s) | Steady-state (steps 4–8) | VRAM reserve / contractions | MP4 vs VSA (`PSNR` / `SSIM`) | Visual findings (frames 0 / 30 / 60 / 90 / 120) |
+|---|---:|---|---:|---|---|---|
+| **Native `vsa`** (`keep=10%`, dense steps 0–1) | `124.6 s` (`02:04`) | `13.5 / 15.7 / 9.2 / 9.1 / 9.3 / 9.8 / 9.2` (`75.6 s`) | `9.29 s/step` | `6.22 GiB` / 5 contractions (`~3.2 GiB`/step) | Baseline (`f0 vs PNG: 25.21 dB / 0.8328`) | Clean choreography, crisp outlines, zero duplication |
+| `HTRC 3D 4×4×4` (`ek=5120, hg=4`, `dense_steps=0`) | `128.6 s` (`02:08`, cold JIT step 0) | `8.7 / 8.7 / 8.5 / 8.4 / 8.5 / 8.5 / 8.5` (`59.7 s`, `-21%`) | `8.46 s/step` | **`2.80 GiB`** / **0 contractions** (`peak_drop=0.66 GiB`) | `13.14 dB / 0.3961` (`f120: 9.98 dB`) | Sharp frames 0–30, fast-clash blur at frame 60, duplicate man at frame 120 |
+| **`HTRC 3D 4×4×4` + `APL_HTRC_DENSE_STEPS=2`** (dense steps 0–1) | **`113.3 s` (`01:53`, -11.3 s vs VSA)** | **`12.5 / 10.1 / 8.6 / 8.7 / 8.6 / 8.6 / 8.6` (`65.7 s`, `-13%`)** | **`8.62 s/step` (-7.2% vs VSA)** | **`2.80 GiB` (2.2× lower)** / **0 contractions** | **`16.32 dB / 0.4862`** (`f120: 14.49 dB`, `f0 vs PNG: 25.43 dB / 0.8408`) | **Zero duplication**; matches VSA scene, wardrobe, choreography, and reset stance; slightly softer fine edge only on rapid contact (frames 60–90) |
+
+Key takeaways:
+1. **Why `dense_steps=2` matters:** Native VSA (`start=0.2`) itself runs full Dense (`comfy_kitchen_int8`) on the first two high-noise steps (`sigma=1.0` and `0.9859`) to lock global layout and entity count before activating sparse routing. Applying the exact same 2-step dense warmup to HTRC (`APL_HTRC_DENSE_STEPS=2` in ComfyNodes `h3/attention_runtime.py`) completely eliminates entity duplication and global layout drift while remaining **faster than native VSA end-to-end (`113.3 s` vs `124.6 s`)** on VSA's own trained checkpoint.
+2. **Speed & VRAM advantage:** Even at 124 frames (`40,756` tokens), `HTRC 3D + dense_steps=2` beats native VSA on every warm step (`8.62` vs `9.29 s/step`, no VSA step-2 compile spike) while cutting VRAM reserve by **2.2×** (`2.80 GiB` vs `6.22 GiB`, 0 vs 5 forced block evictions/step) — and scales smoothly to 260 frames (`78,898` tokens) where native VSA fails block-0 VRAM admission.
+3. **Remaining gap to close via HTRC fine-tuning:** The only remaining visual difference vs VSA is slight fine-contour softness during rapid body contact (frames 60–90) on an unadapted VSA checkpoint, confirming HTRC-aware fine-tuning / LoRA as the right next milestone.
+
 
 
 
