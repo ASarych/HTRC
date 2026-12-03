@@ -197,9 +197,10 @@ criterion is a heuristic, not a rigorous global error bound.
 
 Open research: broader multi-scene, multi-seed quality/latency evaluation,
 independent reproduction, integration with memory admission, and HTRC-aware
-fine-tuning. LoRA/QKVO adaptation and a differentiable backward path are
-proposed next steps, not completed capabilities. No claim of universal
-speedup, equal quality, or production readiness.
+fine-tuning ([proposed VSA → HTRC fine-tuning design doc](docs/HTRC_VSA_FINETUNING_DESIGN.md)).
+LoRA/QKVO adaptation and a differentiable backward path are proposed next steps,
+not completed capabilities. No claim of universal speedup, equal quality, or
+production readiness.
 
 ## License
 
