@@ -1,0 +1,311 @@
+{
+  "pin": "209be8e612f987e3f1ccb76f74e2dd16368106eb",
+  "overlay_base": "dd2d6cea70befbaa2eb9836317c07432af40cd20",
+  "targets": {
+    "engine/include/strata/core/verify.hpp": {
+      "before": "8a17390a71bcb0f7209ba471e889dee4ba7e6f03",
+      "after": "6b8420c88130c62d6092e3acdd019322348c3c96",
+      "edits": [
+        [
+          "    void end_htrc_decode();",
+          "    void end_htrc_decode();\n    bool begin_qsa_plus(int lead,int pages,int mib,std::string& err);\n    void end_qsa_plus();"
+        ],
+        [
+          "    void* htrc_decode_ = nullptr; // opaque CUDA-only owner, stable class layout",
+          "    void* htrc_decode_ = nullptr; // opaque CUDA-only owner, stable class layout\n    void* qsa_plus_ = nullptr; // graph-owned native QSA stage, no model ownership"
+        ],
+        [
+          "bool begin_qsa_plus(int lead,int pages,int mib,std::string& err);",
+          "bool begin_qsa_plus(int lead,int pages,int mib,bool dma,std::string& err);"
+        ],
+        [
+          "bool begin_htrc_decode(float lambda,float rho,std::string& err);",
+          "bool begin_htrc_decode(float lambda,float rho,std::string& err,bool v2=false,bool dma=false,int pages=128,int mib=64);"
+        ]
+      ]
+    },
+    "engine/src/core/verify.cpp": {
+      "before": "16c4fb344e94d7426dcc4cb229396428f8eb713b",
+      "after": "567f1a6b1d4071d8407a4117bbb607e83e8eef69",
+      "edits": [
+        [
+          "#include \"far_attention.cuh\"\n#include <memory>",
+          "#include \"far_attention.cuh\"\n#include \"graph_qsa_prefetch.hpp\"\n#include <memory>"
+        ],
+        [
+          "if(htrc_decode_||!g_||!ss_||!cs_||next_",
+          "if(htrc_decode_||qsa_plus_||!g_||!ss_||!cs_||next_"
+        ],
+        [
+          "Verifier::~Verifier() {\n    end_htrc_decode();",
+          "#include \"graph_qsa_owner.inc\"\nVerifier::~Verifier() {\n    end_qsa_plus();\n    end_htrc_decode();"
+        ],
+        [
+          "bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {\n    using namespace strata::kernels;",
+          "bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {\n    using namespace strata::kernels;\n#ifdef STRATA_HTRC_PREFILL\n    auto* qp=static_cast<QsaPlusOwner*>(qsa_plus_);\n    if(qp&&(T!=1||batch_rec_)){err=\"QSA+ supports only one-token graph windows\";return false;}\n#endif"
+        ],
+        [
+          "        stamp(l, 0, grp);\n#ifdef STRATA_WITH_LOOP",
+          "        stamp(l, 0, grp);\n#ifdef STRATA_HTRC_PREFILL\n        // Join before any writes or reads of the target layer's mutable KV.\n        if(qp&&qp->target[size_t(l)]){\n            const auto e=graph_qsa_join(qp->target[size_t(l)],cs);\n            if(e!=cudaSuccess){err=std::string(\"QSA+ join: \")+cudaGetErrorString(e);return false;}\n        }\n#endif\n#ifdef STRATA_WITH_LOOP"
+        ],
+        [
+          "        stamp(l, 1, grp);\n        float* xm = mixed_ + tb * N;",
+          "#ifdef STRATA_HTRC_PREFILL\n        // The HC read has materialized any previous pending FFN write.\n        // The input step/positions branch is joined above. Snapshot R now,\n        // not mixed_ (which belongs to the source layer's own HC weights).\n        if(qp&&qp->source[size_t(l)]){\n            const auto e=graph_qsa_predict(qp->source[size_t(l)],Rt(tb),pos_i+tb*IQ,\n                                           step_+tb*kStepCount,cs);\n            if(e!=cudaSuccess){err=std::string(\"QSA+ prediction: \")+cudaGetErrorString(e);return false;}\n        }\n#endif\n        stamp(l, 1, grp);\n        float* xm = mixed_ + tb * N;"
+        ],
+        [
+          "                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);\n                stamp(l, 12, grp);",
+          "#ifdef STRATA_HTRC_PREFILL\n                if(qp&&qp->target[size_t(l)]){\n                    const auto e=graph_qsa_resolve(qp->target[size_t(l)],sel_+(size_t)tb*cap_,\n                                                   step_+tb*kStepCount,int(cap_),cs);\n                    if(e!=cudaSuccess){err=std::string(\"QSA+ resolve: \")+cudaGetErrorString(e);return false;}\n                }else\n#endif\n                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);\n                stamp(l, 12, grp);"
+        ],
+        [
+          "    if (T < 1 || T > max_t_) { err = \"verify: window size out of range\"; return false; }\n    // a layer split's hand-off buffers",
+          "    if(qsa_plus_&&(T!=1||prelaunched_||batch_rec_)){err=\"QSA+ rejects speculative or prelaunched windows\";return false;}\n    if (T < 1 || T > max_t_) { err = \"verify: window size out of range\"; return false; }\n    // a layer split's hand-off buffers"
+        ],
+        [
+          "bool Verifier::capture_all(std::string& err) {\n    const OnDevice on_device(device_);",
+          "bool Verifier::capture_all(std::string& err) {\n    if(qsa_plus_){err=\"QSA+ rejects pipelined multi-window capture\";return false;}\n    const OnDevice on_device(device_);"
+        ],
+        [
+          "    VDBG(\"captured; staging\\n\");\n    const Clock::time_point t0 = Clock::now();",
+          "#ifdef STRATA_HTRC_PREFILL\n    if(qsa_plus_){\n        auto* qp=static_cast<QsaPlusOwner*>(qsa_plus_);\n        if(qp->dma){\n            // Previous graph and accepted-token commit must retire before\n            // the exported pinned list or stage can be reused. Outside capture.\n            if(pre){err=\"QSA+ DMA refuses prelaunched graph\";return false;}\n            auto e=cudaStreamSynchronize(cs_);\n            if(e!=cudaSuccess){err=std::string(\"QSA+ DMA retire: \")+cudaGetErrorString(e);return false;}\n            for(auto* a:qp->owned){\n                e=graph_qsa_prepare_dma(a,int(pos0),cs_);\n                if(e!=cudaSuccess){err=std::string(\"QSA+ DMA prepare: \")+cudaGetErrorString(e);return false;}\n            }\n        }\n    }\n#endif\n    VDBG(\"captured; staging\\n\");\n    const Clock::time_point t0 = Clock::now();"
+        ],
+        [
+          "#include \"htrc_hot_v1.h\"",
+          "#include \"htrc_hot_v1.h\"\n#include \"stream_v2_contract.hpp\"\n#include \"stream_v2_host.hpp\""
+        ],
+        [
+          "    const HtrcModuleV1* api=nullptr;\n    std::vector<void*> layers;\n    bool open(std::string& err){",
+          "    const HtrcModuleV1* api=nullptr;\n    const HtrcModuleV2* api2=nullptr;\n    struct Binding {htrc_stream_v2::Pages pages{};strata::kernels::StreamV2Stage* stage=nullptr;int cells=0;};\n    std::vector<Binding> bindings;\n    std::vector<void*> layers;\n    bool open(bool v2,std::string& err){"
+        ],
+        [
+          "std::ifstream selector(folder/\"active.txt\", std::ios::binary);",
+          "std::ifstream selector(folder/(v2?\"active-v2.txt\":\"active.txt\"), std::ios::binary);"
+        ],
+        [
+          "        auto fn=reinterpret_cast<HtrcQueryV1>(GetProcAddress(dll,\"strata_htrc_query_v1\"));",
+          "        if(v2){\n            auto fn=reinterpret_cast<HtrcQueryV2>(GetProcAddress(dll,\"strata_htrc_query_v2\"));\n            const auto* candidate=fn?fn():nullptr;\n            if(!htrc_stream_v2::compatible(candidate)){err=\"HTRC incompatible V2 module \"+name;return false;}\n            api2=candidate;\n            std::fprintf(stderr,\"HTRC module: %s ABI=2 leaf=%u pid=%lu\\n\",name.c_str(),api2->leaf,(unsigned long)GetCurrentProcessId());\n            return true;\n        }\n        auto fn=reinterpret_cast<HtrcQueryV1>(GetProcAddress(dll,\"strata_htrc_query_v1\"));"
+        ],
+        [
+          "        if(api)for(void* f:layers)api->destroy(f);",
+          "        for(auto& b:bindings)if(b.stage)strata::kernels::stream_v2_destroy(b.stage);\n        if(api2)for(void* f:layers)api2->destroy(f);\n        if(api)for(void* f:layers)api->destroy(f);"
+        ],
+        [
+          "bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err){",
+          "bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err,bool v2,bool dma,int pages,int mib){"
+        ],
+        [
+          "    if(!d->open(err))return false;",
+          "    if(v2&&(prelaunched_||fl_active_||commit_live_||remote_opt_||peer_||released_.load()||\n       pages<1||pages>513||mib<1||mib>256)){\n        err=\"HTRC V2 needs idle single-device serial windows and valid stage budget\";return false;\n    }\n#ifdef STRATA_WITH_LOOP\n    if(v2&&(cyclic()||loop_adapter().loaded())){err=\"HTRC V2 rejects loop remapping\";return false;}\n#endif\n    if(!d->open(v2,err))return false;"
+        ],
+        [
+          "    for(int i=0;i<d->n;++i){\n        const auto& k=ss_->qsa_states[i];",
+          "    size_t stage_bytes=0;const size_t stage_limit=size_t(mib)*1024*1024;\n    int streamed=0;\n    if(v2)d->bindings.resize(size_t(d->n));\n    for(int i=0;i<d->n;++i){\n        const auto& k=ss_->qsa_states[i];\n        if(v2){\n            if(k.max_cells<1||k.max_cells>32768||k.n_pages<1||k.n_pages>8192||\n               k.n_slots<1||k.n_slots>k.n_pages||k.kv_elastic>=0||\n               (k.kv_mode!=0&&k.kv_mode!=1)||qsa_pools_fp8(qsa_attn_pools(k))){\n                err=\"HTRC V2 requires fixed native FP16/INT8/Q4/K8V4 resident or streamed KV\";return false;\n            }\n            if(k.kv_mode==1&&(k.map.page_table!=k.page_table||k.map.n_blocks!=k.n_pages||\n               k.map.n_slots!=k.n_slots||k.n_slots<1024||!k.host.present())){\n                err=\"HTRC V2 invalid native streamed cache\";return false;\n            }\n            auto& b=d->bindings[size_t(i)];auto& p=b.pages;\n            b.cells=int(k.max_cells);p.table=k.page_table;p.logical_pages=int(k.n_pages);p.physical_slots=int(k.n_slots);\n            p.format=k.kv_hybrid?htrc_stream_v2::k8v4:k.kv_q4?htrc_stream_v2::q4:k.kv_int8?htrc_stream_v2::i8:htrc_stream_v2::f16;\n            const auto slots=qsa_attn_pools(k);\n            const auto host=k.host;\n            if(k.kv_hybrid){\n                p.slots[0]=slots.k_q;p.slots[1]=slots.k_scale;p.slots[2]=slots.v_q4;\n                if(k.kv_mode==1){p.mapped[0]=host.k_q;p.mapped[1]=host.k_scale;p.mapped[2]=host.v_q4;}\n            }else if(k.kv_q4){\n                p.slots[0]=slots.k_q4;p.slots[1]=slots.v_q4;\n                if(k.kv_mode==1){p.mapped[0]=host.k_q4;p.mapped[1]=host.v_q4;}\n            }else if(k.kv_int8){\n                p.slots[0]=slots.k_q;p.slots[1]=slots.v_q;p.slots[2]=slots.k_scale;p.slots[3]=slots.v_scale;\n                if(k.kv_mode==1){p.mapped[0]=host.k_q;p.mapped[1]=host.v_q;p.mapped[2]=host.k_scale;p.mapped[3]=host.v_scale;}\n            }else{\n                p.slots[0]=slots.k_pool;p.slots[1]=slots.v_pool;\n                if(k.kv_mode==1){p.mapped[0]=host.k_pool;p.mapped[1]=host.v_pool;}\n            }\n            if(!htrc_stream_v2::supports(d->api2,p,b.cells)){err=\"HTRC V2 format/view incompatible\";return false;}\n            if(dma&&k.kv_mode==1&&k.n_slots<k.n_pages){\n                int budget=std::min(pages,int(k.n_pages));\n                if(fail(stream_v2_create(&b.stage,&p,k.map,b.cells,budget,stage_limit-stage_bytes,\n                         k.host_cpu_base,k.host_device_base,k.host_allocation_bytes,cs_),\"V2 stage allocation\"))return false;\n                stage_bytes+=stream_v2_bytes(b.stage);++streamed;\n            }\n            continue;\n        }"
+        ],
+        [
+          "    const size_t bytes=(size_t)(2*d->n+2*256)*sizeof(int);",
+          "    if(v2&&dma&&!streamed){err=\"HTRC+ DMA needs a genuinely nonresident KV layer\";return false;}\n    const size_t bytes=(size_t)(2*d->n+2*256)*sizeof(int);"
+        ],
+        [
+          "        void* f=nullptr; if(fail(d->api->create(&f,capacity,zero,cs_),\"forest allocation\"))return false; d->layers.push_back(f);",
+          "        void* f=nullptr;\n        auto e=v2?d->api2->create(&f,capacity,64ull*1024*1024,zero,cs_):d->api->create(&f,capacity,zero,cs_);\n        if(fail(e,\"forest allocation\"))return false;\n        if(!f){err=\"HTRC module returned empty state\";return false;}\n        d->layers.push_back(f);"
+        ],
+        [
+          "    std::fprintf(stderr,\"HTRC decode: L%u true replacement of %d QSA layers, native QSA selector, lambda=%.6g rho=%.6g\\n\",d->api->leaf,d->n,lambda,rho);",
+          "    for(auto* tab:{&launched_,&launched_nr_})for(auto& row:*tab)for(auto& b:row)b=false;\n    std::fprintf(stderr,\"HTRC decode: ABI=%d L%u replacement of %d QSA layers, native selector, lambda=%.6g rho=%.6g DMA layers=%d stage_bytes=%zu\\n\",\n        v2?2:1,v2?d->api2->leaf:d->api->leaf,d->n,lambda,rho,streamed,stage_bytes);"
+        ],
+        [
+          "    (void)lambda;(void)rho;err=\"HTRC decode unavailable\";return false;",
+          "    (void)lambda;(void)rho;(void)v2;(void)dma;(void)pages;(void)mib;err=\"HTRC decode unavailable\";return false;"
+        ],
+        [
+          "    if(cs_)(void)cudaStreamSynchronize(cs_);\n    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)\n        if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}\n    delete static_cast<HtrcDecodeOwner*>(htrc_decode_);htrc_decode_=nullptr;",
+          "    if(cs_&&cudaStreamSynchronize(cs_)!=cudaSuccess)std::abort();\n    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)\n        if(ex){if(cudaGraphExecDestroy(ex)!=cudaSuccess)std::abort();ex=nullptr;}\n    for(auto* tab:{&launched_,&launched_nr_})for(auto& row:*tab)for(auto& b:row)b=false;\n    delete static_cast<HtrcDecodeOwner*>(htrc_decode_);htrc_decode_=nullptr;"
+        ],
+        [
+          "    using namespace strata::kernels;\n#ifdef STRATA_HTRC_PREFILL\n    auto* qp=static_cast<QsaPlusOwner*>(qsa_plus_);",
+          "    using namespace strata::kernels;\n    bool stream_v2_window=false;\n#ifdef STRATA_HTRC_PREFILL\n    auto* hd2=static_cast<HtrcDecodeOwner*>(htrc_decode_);\n    stream_v2_window=hd2&&hd2->api2;\n    if(stream_v2_window&&(T!=1||batch_rec_)){err=\"HTRC V2 requires a single-token window\";return false;}\n    auto* qp=static_cast<QsaPlusOwner*>(qsa_plus_);"
+        ],
+        [
+          "} pdl_window(G == 1 && pdl_supported()",
+          "} pdl_window(!stream_v2_window && G == 1 && pdl_supported()"
+        ],
+        [
+          "                }else\n#endif\n                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);\n                stamp(l, 12, grp);",
+          "                }else if(stream_v2_window&&qi>=0&&qi<hd2->n&&hd2->bindings[size_t(qi)].stage){\n                    const auto e=stream_v2_resolve(hd2->bindings[size_t(qi)].stage,sel_,step_,int(cap_));\n                    if(e!=cudaSuccess){err=std::string(\"HTRC V2 resolve: \")+cudaGetErrorString(e);return false;}\n                }else\n#endif\n                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);\n                stamp(l, 12, grp);"
+        ],
+        [
+          "                    HtrcPagesV1 pages{st.k_pool,st.v_pool,st.page_table,\n                         (int)s.page_size,(int)st.n_pages,(int)st.n_slots};\n                    const auto e=d->api->enqueue(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,\n                                                                    attn_,d->status((int)qi),d->position((int)qi));\n                    if(e!=cudaSuccess){err=std::string(\"HTRC CUDA Graph enqueue: \")+cudaGetErrorString(e);return false;}",
+          "                    if(d->api2){\n                        auto& b=d->bindings[size_t(qi)];\n                        htrc_stream_v2::Demand demand{};\n                        void* f=d->layers[size_t(qi)];\n                        auto e=d->api2->plan(f,&b.pages,qcur_,sel_,step_,d->lambda,d->rho,0,\n                                             d->status(int(qi)),d->position(int(qi)),&demand);\n                        if(e==cudaSuccess&&!htrc_stream_v2::matches_demand(d->api2,demand,b.cells,sel_,step_,d->status(int(qi)),d->lambda))\n                            e=cudaErrorInvalidValue;\n                        if(e==cudaSuccess)e=d->api2->evaluate(f,attn_);\n                        if(e==cudaSuccess&&b.stage)e=stream_v2_export(b.stage,demand);\n                        if(e!=cudaSuccess){err=std::string(\"HTRC V2 graph: \")+cudaGetErrorString(e);return false;}\n                    }else{\n                        HtrcPagesV1 pages{st.k_pool,st.v_pool,st.page_table,\n                             (int)s.page_size,(int)st.n_pages,(int)st.n_slots};\n                        const auto e=d->api->enqueue(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,\n                                                                        attn_,d->status((int)qi),d->position((int)qi));\n                        if(e!=cudaSuccess){err=std::string(\"HTRC CUDA Graph enqueue: \")+cudaGetErrorString(e);return false;}\n                    }"
+        ],
+        [
+          "    if(qsa_plus_&&(T!=1||prelaunched_||batch_rec_))",
+          "    if((qsa_plus_||htrc_decode_)&&(T!=1||prelaunched_||batch_rec_))"
+        ],
+        [
+          "    if(qsa_plus_){err=\"QSA+ rejects pipelined multi-window capture\";return false;}",
+          "    if(qsa_plus_||htrc_decode_){err=\"Experimental attention rejects pipelined multi-window capture\";return false;}"
+        ],
+        [
+          "    VDBG(\"captured; staging\\n\");\n    const Clock::time_point t0 = Clock::now();",
+          "#ifdef STRATA_HTRC_PREFILL\n    if(htrc_decode_){\n        auto* d=static_cast<HtrcDecodeOwner*>(htrc_decode_);\n        if(d->api2){\n            if(pre){err=\"HTRC V2 refuses prelaunch\";return false;}\n            bool staged=false;for(const auto& b:d->bindings)staged|=b.stage!=nullptr;\n            if(staged){\n                auto e=cudaStreamSynchronize(cs_);\n                if(e!=cudaSuccess){err=\"HTRC V2 prior graph/commit retirement failed\";return false;}\n                for(auto& b:d->bindings)if(b.stage){\n                    e=stream_v2_prepare(b.stage,int(pos0));\n                    if(e!=cudaSuccess){err=std::string(\"HTRC V2 DMA prepare: \")+cudaGetErrorString(e);return false;}\n                }\n            }\n        }\n    }\n#endif\n    VDBG(\"captured; staging\\n\");\n    const Clock::time_point t0 = Clock::now();"
+        ],
+        [
+          "if(k.max_cells<1||k.max_cells>32768||k.n_pages<1||k.n_pages>8192||",
+          "if(k.max_cells<1||k.max_cells>htrc_stream_v2::max_cells||\n               k.n_pages<1||k.n_pages>htrc_stream_v2::max_pages||"
+        ],
+        [
+          "    for(int i=0;i<d->n;++i){\n        int capacity=(int)ss_->qsa_states[i].max_cells;",
+          "    size_t forest_bytes=0;\n    for(int i=0;i<d->n;++i){\n        int capacity=(int)ss_->qsa_states[i].max_cells;"
+        ],
+        [
+          "        auto e=v2?d->api2->create(&f,capacity,64ull*1024*1024,zero,cs_):d->api->create(&f,capacity,zero,cs_);\n        if(fail(e,\"forest allocation\"))return false;\n        if(!f){err=\"HTRC module returned empty state\";return false;}\n        d->layers.push_back(f);",
+          "        size_t available=0,total_device=0;\n        if(v2&&fail(cudaMemGetInfo(&available,&total_device),\"available VRAM\"))return false;\n        if(v2&&!available){err=\"HTRC V2 no available VRAM for forest\";return false;}\n        auto e=v2?d->api2->create(&f,capacity,available,zero,cs_):d->api->create(&f,capacity,zero,cs_);\n        if(e!=cudaSuccess){\n            if(f&&v2)d->api2->destroy(f);\n            if(v2)err=\"HTRC V2 forest allocation layer \"+std::to_string(i)+\" capacity=\"+\n                std::to_string(capacity)+\" available_bytes=\"+std::to_string(available)+\": \"+cudaGetErrorString(e);\n            else (void)fail(e,\"forest allocation\");\n            return false;\n        }\n        if(!f){err=\"HTRC module returned empty state\";return false;}\n        d->layers.push_back(f);\n        if(v2){\n            size_t used=d->api2->state_bytes(f);\n            if(!used||used>available){err=\"HTRC V2 invalid state byte accounting\";return false;}\n            forest_bytes+=used;\n        }"
+        ],
+        [
+          "stage_bytes=%zu\\n\",\n        v2?2:1,v2?d->api2->leaf:d->api->leaf,d->n,lambda,rho,streamed,stage_bytes);",
+          "stage_bytes=%zu forest_bytes=%zu\\n\",\n        v2?2:1,v2?d->api2->leaf:d->api->leaf,d->n,lambda,rho,streamed,stage_bytes,forest_bytes);"
+        ]
+      ]
+    },
+    "engine/src/program/generate.cpp": {
+      "before": "9a02302536d964d11e67a3cc0cc99286590a551d",
+      "after": "914eda49c4676ba14b6237ea8e7bed4d4e1cbe99",
+      "edits": [
+        [
+          "attn_prefill_switch attn_modules_v1\\n",
+          "attn_prefill_switch attn_modules_v1 attn_qsa_plus_graph_v1\\n"
+        ],
+        [
+          "                if(attention_plan.decode&&(req_prefill_only||n+max_new>o.max_context)){",
+          "                if(attention_plan.qsa_plus&&(o.pipeline_windows>=2||std::getenv(\"STRATA_PIPELINE_SWITCH\"))){\n                    std::printf(\"ERR QSA+ requires serial one-token decode; disable pipeline switch and windows >=2\\n\");\n                    std::fflush(stdout);continue;\n                }\n                if(attention_plan.decode&&(req_prefill_only||n+max_new>o.max_context)){"
+        ],
+        [
+          "                ~DecodeOwnerScope(){if(v)v->end_htrc_decode();}",
+          "                ~DecodeOwnerScope(){if(v){v->end_qsa_plus();v->end_htrc_decode();}}"
+        ],
+        [
+          "                if(merge_T!=0||!ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err)){\n                    std::printf(\"ERR HTRC decode setup: %s\\n\",merge_T?\"merged first window unsupported\":err.c_str());\n                    std::fflush(stdout);continue;\n                }\n                htrc_decode_scope.v=&ver;",
+          "                const bool setup=merge_T==0&&(attention_plan.qsa_plus?\n                    ver.begin_qsa_plus(attention_plan.qsa_options.lead,attention_plan.qsa_options.pages,\n                                       attention_plan.qsa_options.mib,err):\n                    ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err));\n                if(!setup){\n                    std::printf(\"ERR attention decode setup: %s\\n\",merge_T?\"merged first window unsupported\":err.c_str());\n                    std::fflush(stdout);continue;\n                }\n                htrc_decode_scope.v=&ver;"
+        ],
+        [
+          "attention_plan.qsa_options.mib,err):",
+          "attention_plan.qsa_options.mib,attention_plan.qsa_options.dma,err):"
+        ],
+        [
+          "attn_prefill_switch attn_modules_v1 attn_qsa_plus_graph_v1\\n",
+          "attn_prefill_switch attn_modules_v1 attn_qsa_plus_graph_v1 attn_qsa_plus_dma_v1\\n"
+        ],
+        [
+          "if(attention_plan.qsa_plus&&(o.pipeline_windows>=2||std::getenv(\"STRATA_PIPELINE_SWITCH\")))",
+          "if((attention_plan.qsa_plus||attention_plan.stream_v2)&&(o.pipeline_windows>=2||std::getenv(\"STRATA_PIPELINE_SWITCH\")))"
+        ],
+        [
+          "ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err));",
+          "ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err,\n                        attention_plan.stream_v2,attention_plan.qsa_options.dma,\n                        attention_plan.qsa_options.pages,attention_plan.qsa_options.mib));"
+        ],
+        [
+          "attn_qsa_plus_dma_v1\\n",
+          "attn_qsa_plus_dma_v1 attn_stream_v2\\n"
+        ]
+      ]
+    },
+    "engine/cmake/strata_gpu_engine.cmake": {
+      "before": "fa55368bfd4317d1ccd9fd742bf06de3c069b1ec",
+      "after": "3943fee831b7ca6485e039bf623d2086cccf6f6d",
+      "edits": [
+        [
+          "    target_sources(strata_kernels PRIVATE\n      src/kernels/cuda/htrc/qsa_index.cu",
+          "    target_compile_definitions(strata_kernels PRIVATE STRATA_HTRC_PREFILL=1)\n    target_sources(strata_kernels PRIVATE\n      src/kernels/cuda/htrc/qsa_index.cu"
+        ]
+      ]
+    },
+    "engine/src/kernels/cuda/kv_stream.cu": {
+      "before": "727e80770062d9621ca32301f77828153ed60a31",
+      "after": "5c5539943a0663fabb6777e4eae26f6dbb72b370",
+      "edits": [
+        [
+          "}  // namespace strata::kernels\n",
+          "}  // namespace strata::kernels\n\n#ifdef STRATA_HTRC_PREFILL\n#include \"htrc/graph_qsa_prefetch.inc\"\n#endif\n"
+        ],
+        [
+          "#include \"htrc/graph_qsa_prefetch.inc\"",
+          "#include \"htrc/graph_qsa_prefetch.inc\"\n#include \"htrc/stream_v2_host.inc\""
+        ]
+      ]
+    },
+    "engine/src/kernels/cuda/htrc/attention_modules.hpp": {
+      "before": "e90787b3dbb06fc4d7adc019142044f37f00c753",
+      "after": "f9adc54614d700b403e2f094b0fb982e6df20d0b",
+      "edits": [
+        [
+          "#include <string>",
+          "#include <string>\n#include \"graph_qsa_options.hpp\""
+        ],
+        [
+          "bool probe=false,replace=false,decode=false;",
+          "bool probe=false,replace=false,decode=false,qsa_plus=false;\n    GraphQsaOptions qsa_options;"
+        ],
+        [
+          "decode==p.decode&&lambda",
+          "decode==p.decode&&qsa_plus==p.qsa_plus&&qsa_options==p.qsa_options&&lambda"
+        ],
+        [
+          "std::string preset=\"native\",index,op,error;",
+          "std::string preset=\"native\",index,op,error;\n    GraphQsaOptions qsa_options;"
+        ],
+        [
+          "return preset!=\"native\";",
+          "return preset!=\"native\"&&preset!=\"qsa\";"
+        ],
+        [
+          "        if(key.rfind(\"attn_\",0)==0",
+          "        if(qsa_options.consume(key,value,error))return true;\n        if(key.rfind(\"attn_\",0)==0"
+        ],
+        [
+          "        if(preset==\"native\"){}",
+          "        if(preset==\"native\"||preset==\"qsa\"){}\n        else if(preset==\"qsa_plus\"){p.decode=true;p.qsa_plus=true;p.qsa_options=qsa_options;}\n        else if(preset==\"htrc_plus\")return reject(\"HTRC+ unavailable: streamed HTRC graph backend not integrated\");"
+        ],
+        [
+          "        const auto* spec=operator_spec(p.op);",
+          "        if(qsa_options.specified()&&!p.qsa_plus)return reject(\"attn_prefetch_* requires attention=qsa_plus\");\n        if(p.qsa_plus&&!qsa_options.valid())return reject(\"invalid QSA+ options\");\n        const auto* spec=operator_spec(p.op);"
+        ],
+        [
+          "decode=false,qsa_plus=false;",
+          "decode=false,qsa_plus=false,stream_v2=false;"
+        ],
+        [
+          "qsa_plus==p.qsa_plus&&qsa_options",
+          "qsa_plus==p.qsa_plus&&stream_v2==p.stream_v2&&qsa_options"
+        ],
+        [
+          "else if(preset==\"htrc_plus\")return reject(\"HTRC+ unavailable: streamed HTRC graph backend not integrated\");",
+          "else if(preset==\"htrc_stream\"||preset==\"htrc_stream_exact\"||preset==\"htrc_plus\"){\n            p.op=\"tree_first\";p.decode=true;p.stream_v2=true;p.qsa_options=qsa_options;\n            if(qsa_options.lead_set)return reject(\"V2 uses previous-token actual demand, not layer lead\");\n            if(preset==\"htrc_plus\"){\n                if(qsa_options.transport_set&&!qsa_options.dma)return reject(\"HTRC+ requires DMA\");\n                p.qsa_options.dma=true;\n            }else if(qsa_options.transport_set&&!qsa_options.dma)\n                return reject(\"V2 baseline needs no transport option; use dma explicitly\");\n            if(!p.qsa_options.dma&&(qsa_options.pages_set||qsa_options.mib_set))\n                return reject(\"V2 stage budget requires DMA\");\n        }"
+        ],
+        [
+          "if(qsa_options.specified()&&!p.qsa_plus)return reject(\"attn_prefetch_* requires attention=qsa_plus\");",
+          "if(qsa_options.specified()&&!p.qsa_plus&&!p.stream_v2)return reject(\"attn_prefetch_* requires QSA+ or V2\");"
+        ],
+        [
+          "(p.replace||preset==\"htrc_decode\")&&spec->lambda",
+          "(p.replace||preset==\"htrc_decode\"||preset==\"htrc_stream\"||preset==\"htrc_plus\")&&spec->lambda"
+        ]
+      ]
+    }
+  },
+  "copies": {
+    "graph_qsa_policy.hpp": "0edd35e80b1a22136661eece49ec47871d4d520a",
+    "graph_qsa_prefetch.hpp": "77e5aff87d3a6d17fe10dd545840a62841bf6e02",
+    "graph_qsa_prefetch.inc": "a30ce4eedf97a2e3474c4a593b170164332ae2bc",
+    "graph_qsa_options.hpp": "d91f0c3690f4fda30fe9794c903cb9bbfc48831e",
+    "graph_qsa_owner.inc": "08a556d2ac4e8bd57b611d5d7795e352a17de57a",
+    "graph_dma_plan.hpp": "973f8cdf1abb139892e39d825841329a6c801d28",
+    "graph_dma_transport.cuh": "fbb304b3bba7c81a350f13476a6989c4f3a75de1",
+    "page_dma_batch.hpp": "d29f53b076d7fcc45895245cf61890853d01b4ef",
+    "page_dma_submit.cuh": "b57380fc53918a43ef431ff05ce584e794247f37",
+    "htrc_hot_v2.h": "c3bd898c0e97b1e144580cea8b8907fd878897de",
+    "stream_pages_v2.hpp": "e77c5d1325eba8aca968ccf85584dc222e97f531",
+    "stream_v2_contract.hpp": "750dbbe8b5ac4bc7e2a4574aa1163435a74d09f2",
+    "graph_leaf_stage.cuh": "e289dec527181c1458466fb0834ecba512b9b4b5",
+    "stream_v2_host.hpp": "5d0f952c37fe2bf8c672a53dcb1c621951279534",
+    "stream_v2_host.inc": "247928e2eeb3f574b1ae9bdcf25ca61e90a98711"
+  }
+}
