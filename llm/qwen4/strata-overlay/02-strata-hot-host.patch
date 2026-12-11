@@ -1,0 +1,117 @@
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 6e065b4..88dd06b 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -33,6 +33,9 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include <filesystem>
++#include <fstream>
++#include "htrc_hot_v1.h"
+ #include <intrin.h>
+ #endif
+ 
+@@ -794,14 +797,47 @@ void Verifier::diag(std::FILE* f) const {
+ #ifdef STRATA_HTRC_PREFILL
+ namespace {
+ struct HtrcDecodeOwner {
+-    std::vector<std::unique_ptr<htrc_attn::Forest>> layers;
++    HMODULE dll=nullptr;
++    const HtrcModuleV1* api=nullptr;
++    std::vector<void*> layers;
++    bool open(std::string& err){
++        wchar_t buf[32768]{};
++        DWORD count=GetModuleFileNameW(nullptr,buf,32768);
++        if(!count||count>=32768){err="HTRC executable path unavailable";return false;}
++        auto folder=std::filesystem::path(buf).parent_path()/"attention-modules";
++        std::ifstream selector(folder/"active.txt", std::ios::binary);
++        std::string name;
++        if(!selector||!std::getline(selector,name)||name.size()>33){
++            err="HTRC module selector missing or too long";return false;
++        }
++        if(!name.empty()&&name.back()=='\r')name.pop_back();
++        if(name.empty()||name.size()>32||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos){
++            err="HTRC invalid module name";return false;
++        }
++        auto path=folder/("htrc-"+name+".dll");
++        dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++        if(!dll){err="HTRC cannot load "+name+" (Windows "+std::to_string(GetLastError())+")";return false;}
++        auto fn=reinterpret_cast<HtrcQueryV1>(GetProcAddress(dll,"strata_htrc_query_v1"));
++        const auto* candidate=fn?fn():nullptr;
++        if(!candidate||candidate->version!=1||candidate->bytes!=sizeof(HtrcModuleV1)||
++           candidate->queries!=16||candidate->kv_heads!=2||candidate->head_dim!=256||candidate->page_size!=4||
++           candidate->leaf<4||candidate->leaf>128||(candidate->leaf&(candidate->leaf-1))||
++           !candidate->create||!candidate->enqueue||!candidate->destroy){
++            err="HTRC incompatible module "+name;return false;
++        }
++        api=candidate;
++        std::fprintf(stderr,"HTRC module: %s ABI=1 leaf=%u pid=%lu\n",name.c_str(),api->leaf,(unsigned long)GetCurrentProcessId());
++        return true;
++    }
++
+     int *state=nullptr,*host=nullptr;
+     float lambda=0,rho=1;
+     int n=0;
+     ~HtrcDecodeOwner(){
+-        layers.clear();
++        if(api)for(void* f:layers)api->destroy(f);
+         if(state)cudaFree(state);
+         if(host)cudaFreeHost(host);
++        if(dll)FreeLibrary(dll);
+     }
+     int* position(int q) const {return state+q;}
+     int* status(int q) const {return state+n+q;}
+@@ -816,11 +852,12 @@ bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err){
+         err="HTRC decode requires a fresh unsplit verifier";return false;
+     }
+     const auto s=shapes_of(*g_);
+-    if(s.n_head!=htrc_attn::Q||s.n_head_kv!=htrc_attn::H||s.head_dim!=htrc_attn::D||s.page_size!=4||s.idx_top_k!=2048){
++    if(s.n_head!=16||s.n_head_kv!=2||s.head_dim!=256||s.page_size!=4||s.idx_top_k!=2048){
+         err="HTRC decode unsupported QSA geometry";return false;
+     }
+     const OnDevice on(device_);
+     auto d=std::make_unique<HtrcDecodeOwner>();
++    if(!d->open(err))return false;
+     d->lambda=lambda;d->rho=rho;d->n=(int)g_->n_qsa_layers();
+     auto fail=[&](cudaError_t e,const char* what){
+         if(e==cudaSuccess)return false;
+@@ -834,22 +871,19 @@ bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err){
+             err="HTRC decode requires resident FP16 KV (all QSA layers, context <=32768)";return false;
+         }
+     }
+-    const size_t bytes=(size_t)(2*d->n+htrc_attn::H*htrc_attn::D)*sizeof(int);
++    const size_t bytes=(size_t)(2*d->n+2*256)*sizeof(int);
+     if(fail(cudaMalloc(&d->state,bytes),"state allocation")||
+        fail(cudaMallocHost(&d->host,(size_t)d->n*sizeof(int)),"status allocation")||
+        fail(cudaMemsetAsync(d->state,0,bytes,cs_),"state reset"))return false;
+     const float* zero=reinterpret_cast<float*>(d->state+2*d->n);
+     for(int i=0;i<d->n;++i){
+-        constexpr int L=htrc_attn::L;
+         int capacity=(int)ss_->qsa_states[i].max_cells;
+-        auto f=std::make_unique<htrc_attn::Forest>();
+-        if(fail(f->init(capacity,(capacity+L-1)/L,64ull*1024*1024,zero,cs_),"forest allocation"))return false;
+-        d->layers.push_back(std::move(f));
++        void* f=nullptr; if(fail(d->api->create(&f,capacity,zero,cs_),"forest allocation"))return false; d->layers.push_back(f);
+     }
+     // Graphs are mode-owned. Invalidating them does not touch model weights.
+     for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
+         if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
+-    std::fprintf(stderr,"HTRC decode: true replacement of %d QSA layers, native QSA selector, lambda=%.6g rho=%.6g\n",d->n,lambda,rho);
++    std::fprintf(stderr,"HTRC decode: L%u true replacement of %d QSA layers, native QSA selector, lambda=%.6g rho=%.6g\n",d->api->leaf,d->n,lambda,rho);
+     htrc_decode_=d.release();return true;
+ #else
+     (void)lambda;(void)rho;err="HTRC decode unavailable";return false;
+@@ -3030,10 +3064,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     if(T!=1||n!=1||tb!=0||qi<0||qi>=d->n){
+                         err="HTRC decode only supports committed one-token windows";return false;
+                     }
+-                    htrc_attn::Pages pages{reinterpret_cast<const __half*>(st.k_pool),
+-                         reinterpret_cast<const __half*>(st.v_pool),st.page_table,
++                    HtrcPagesV1 pages{st.k_pool,st.v_pool,st.page_table,
+                          (int)s.page_size,(int)st.n_pages,(int)st.n_slots};
+-                    const auto e=d->layers[(size_t)qi]->enqueue_graph(pages,qcur_,sel_,step_,d->lambda,d->rho,false,
++                    const auto e=d->api->enqueue(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,
+                                                                     attn_,d->status((int)qi),d->position((int)qi));
+                     if(e!=cudaSuccess){err=std::string("HTRC CUDA Graph enqueue: ")+cudaGetErrorString(e);return false;}
+                 }else

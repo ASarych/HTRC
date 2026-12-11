@@ -1,0 +1,35 @@
+GPU NVIDIA GeForce RTX 5070 Ti cc=12.0 SM=70
+PASS GPU planner bit-exact parity vs CPU reference (30 cases including n=1M)
+--- Format f16 (8192 B/page, 128K host UVA -> 16K VRAM pool): ALL PARITY & GRAPH GATES PASS ---
+FMT=f16  8L_0pct_cold(VRAM)     open= 8 cold= 0 | plan=  5.89us res=  4.10us copy=   4.10us (  0.0 GB/s) attn=  10.82us | total=  24.90us
+FMT=f16  8L_25pct_cold(2L)      open= 8 cold= 2 | plan=  6.14us res=  4.10us copy=  24.58us ( 10.7 GB/s) attn=  10.88us | total=  45.76us
+FMT=f16  8L_100pct_cold(8L)     open= 8 cold= 8 | plan=  6.14us res=  4.10us copy=  83.97us ( 12.5 GB/s) attn=  10.88us | total= 105.09us
+FMT=f16  32L_25pct_cold(8L)     open=32 cold= 8 | plan=  6.27us res=  4.10us copy=  83.97us ( 12.5 GB/s) attn=  14.98us | total= 109.31us
+FMT=f16  32L_100pct_cold(32L)   open=32 cold=32 | plan=  6.37us res=  4.10us copy= 321.54us ( 13.0 GB/s) attn=  14.98us | total= 346.98us
+FMT=f16  64L_100pct_cold(64L)   open=64 cold=64 | plan=  8.16us res=  4.10us copy= 638.98us ( 13.1 GB/s) attn=  25.22us | total= 676.48us
+FMT=f16  16L_overflow_directUVA open=16 cold= 8 | plan=  6.05us res=  2.05us copy=   4.10us (  0.0 GB/s) attn=  94.85us | total= 106.94us
+--- Format i8 (4224 B/page, 128K host UVA -> 16K VRAM pool): ALL PARITY & GRAPH GATES PASS ---
+FMT=i8   8L_0pct_cold(VRAM)     open= 8 cold= 0 | plan=  6.05us res=  4.10us copy=   2.08us (  0.0 GB/s) attn=  12.86us | total=  25.28us
+FMT=i8   8L_25pct_cold(2L)      open= 8 cold= 2 | plan=  6.34us res=  4.10us copy=  16.38us (  8.3 GB/s) attn=  11.01us | total=  37.89us
+FMT=i8   8L_100pct_cold(8L)     open= 8 cold= 8 | plan=  6.08us res=  4.10us copy=  47.10us ( 11.5 GB/s) attn=  10.88us | total=  68.19us
+FMT=i8   32L_25pct_cold(8L)     open=32 cold= 8 | plan=  6.43us res=  4.10us copy=  47.10us ( 11.5 GB/s) attn=  17.02us | total=  74.66us
+FMT=i8   32L_100pct_cold(32L)   open=32 cold=32 | plan=  6.34us res=  4.10us copy= 172.03us ( 12.6 GB/s) attn=  17.02us | total= 199.49us
+FMT=i8   64L_100pct_cold(64L)   open=64 cold=64 | plan=  8.06us res=  4.10us copy= 337.92us ( 12.8 GB/s) attn=  27.26us | total= 377.34us
+FMT=i8   16L_overflow_directUVA open=16 cold= 8 | plan=  6.30us res=  2.05us copy=   2.08us (  0.0 GB/s) attn=  53.86us | total=  64.38us
+--- Format q4 (2304 B/page, 128K host UVA -> 16K VRAM pool): ALL PARITY & GRAPH GATES PASS ---
+FMT=q4   8L_0pct_cold(VRAM)     open= 8 cold= 0 | plan=  5.95us res=  4.10us copy=   2.08us (  0.0 GB/s) attn=  10.82us | total=  23.46us
+FMT=q4   8L_25pct_cold(2L)      open= 8 cold= 2 | plan=  6.14us res=  4.10us copy=  10.24us (  7.2 GB/s) attn=  10.82us | total=  31.39us
+FMT=q4   8L_100pct_cold(8L)     open= 8 cold= 8 | plan=  6.14us res=  4.10us copy=  26.62us ( 11.1 GB/s) attn=  10.88us | total=  47.78us
+FMT=q4   32L_25pct_cold(8L)     open=32 cold= 8 | plan=  6.30us res=  4.10us copy=  26.62us ( 11.1 GB/s) attn=  17.02us | total=  54.05us
+FMT=q4   32L_100pct_cold(32L)   open=32 cold=32 | plan=  6.14us res=  4.10us copy=  94.21us ( 12.5 GB/s) attn=  17.02us | total= 121.47us
+FMT=q4   64L_100pct_cold(64L)   open=64 cold=64 | plan=  8.03us res=  4.10us copy= 182.27us ( 12.9 GB/s) attn=  27.26us | total= 221.66us
+FMT=q4   16L_overflow_directUVA open=16 cold= 8 | plan=  6.14us res=  2.05us copy=   2.08us (  0.0 GB/s) attn=  29.28us | total=  39.55us
+--- Format k8v4 (3264 B/page, 128K host UVA -> 16K VRAM pool): ALL PARITY & GRAPH GATES PASS ---
+FMT=k8v4 8L_0pct_cold(VRAM)     open= 8 cold= 0 | plan=  5.92us res=  4.10us copy=   4.10us (  0.0 GB/s) attn=  10.82us | total=  24.96us
+FMT=k8v4 8L_25pct_cold(2L)      open= 8 cold= 2 | plan=  6.24us res=  4.10us copy=  12.29us (  8.5 GB/s) attn=  10.82us | total=  33.50us
+FMT=k8v4 8L_100pct_cold(8L)     open= 8 cold= 8 | plan=  6.21us res=  4.10us copy=  36.86us ( 11.3 GB/s) attn=  10.88us | total=  58.27us
+FMT=k8v4 32L_25pct_cold(8L)     open=32 cold= 8 | plan=  6.43us res=  4.10us copy=  36.86us ( 11.3 GB/s) attn=  17.02us | total=  64.42us
+FMT=k8v4 32L_100pct_cold(32L)   open=32 cold=32 | plan=  6.21us res=  4.10us copy= 131.07us ( 12.8 GB/s) attn=  17.02us | total= 158.40us
+FMT=k8v4 64L_100pct_cold(64L)   open=64 cold=64 | plan=  8.06us res=  4.10us copy= 258.05us ( 13.0 GB/s) attn=  27.26us | total= 297.47us
+FMT=k8v4 16L_overflow_directUVA open=16 cold= 8 | plan=  6.27us res=  2.05us copy=   4.10us (  0.0 GB/s) attn=  43.65us | total=  56.13us
+PASS: all GPU planner, CLOCK eviction, zero-eviction overflow UVA fallback, CUDA Graph, and FP64 oracle gates

@@ -1,0 +1,62 @@
+--- a/engine/src/inkling2/cuda/ink_runner.cuh
++++ b/engine/src/inkling2/cuda/ink_runner.cuh
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "ink_attn.cuh"
++#include "ink_htrc.cuh"          // opt-in STRATA_INK_HTRC=1: HTRC/Quest bounding-box block-sparse global attention
+ #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
+ #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
+ #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
+@@ -2992,6 +2993,7 @@
+ 
+     // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
+     InkKvVisitDesc kv_desc[kInkVisits]{};
++    InkHtrcState htrc;
+     void* host_kv_raw_k[kInkVisits]   = {};
+     void* host_kv_raw_v[kInkVisits]   = {};
+     void* host_kv_raw_ksc[kInkVisits] = {};
+@@ -4051,6 +4053,7 @@
+                 INK_CK(cudaHostAlloc(&h_ep_y,   MB * kInkHidden * sizeof(float),   cudaHostAllocPortable));
+             }
+         }
++        htrc.init(max_ctx, max_slots, kv_desc, m.ls_active, m.ep2_active);
+     }
+ 
+     // Elastic Global KV Cache Growth: starts compact (4K..8K) and grows in 8K-token chunks up to max_ctx!
+@@ -5780,6 +5783,9 @@
+                 elastic_kv.write_tier2_kv_batch(visit, d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, p_min, p_max, M, st);
+             }
+         }
++        if (!is_swa && mode == 0 && !t2_write && htrc.enabled) {
++            htrc.update_after_kv_write(visit, kv_desc[visit], slot0, d_pos, p0_val, M, st);
++        }
+ 
+         // 7. RelPos Table + Fused Sink Flash-GQA (Adaptive Split-K 16/32 for M==1 (#6591), O(1)-VRAM KV-Tiled TC for prefill M>=128 (#6609/#6605)!)
+         prof_mark_end(2); prof_mark_start();
+@@ -5910,16 +5916,23 @@
+                 dim3 gsp(kInkKVHeads, n_sp, M);
+                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
+                 bool tc_done = false;
++                bool htrc_done = false;
++                if (!is_swa && mode == 0 && M == 1 && htrc.enabled) {
++                    htrc_done = htrc.run_decode_splitk(
++                        visit, kv_desc[visit], slot0,
++                        d_q, d_rel_table, d_sinks, d_pos,
++                        d_attn_pm, d_attn_pl, d_attn_po, n_sp, st);
++                }
+                 const bool tc_set = sm120_cfg(m.primary_gpu).tc_attn;
+                 const bool tc_by_rule = !tc_set && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
+-                if (!is_swa && !dpol_short_kv && (tc_set || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
++                if (!htrc_done && !is_swa && !dpol_short_kv && (tc_set || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
+                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
+                     tc_done = tcattn::launch(st, d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                                              (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
+                                              (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr, (mode == 2) ? d_tree_dep : nullptr,
+                                              deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M, 0, 0, tcattn::nbuf_cfg(), tcattn::depth_cfg(), tc_by_rule);
+                 }
+-                if (tc_done) {
++                if (htrc_done || tc_done) {
+                 } else if (mode == 2 && is_swa && M >= 2 && M <= 16 && d_tree_anc32 != nullptr && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
+                     n_sp = 8;
+                     rtx5090::k_ink_flash_swa_tree_shared<<<dim3(kInkHeads, n_sp, (M + 7) / 8), 128, 0, st>>>(

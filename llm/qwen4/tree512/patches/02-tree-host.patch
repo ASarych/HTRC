@@ -1,0 +1,73 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -799,6 +799,7 @@
+ struct HtrcDecodeOwner {
+     HMODULE dll=nullptr;
+     const HtrcModuleV1* api=nullptr;
++    decltype(HtrcModuleV1::enqueue) tree_enqueue=nullptr;
+     std::vector<void*> layers;
+     bool open(std::string& err){
+         wchar_t buf[32768]{};
+@@ -825,6 +826,13 @@
+            !candidate->create||!candidate->enqueue||!candidate->destroy){
+             err="HTRC incompatible module "+name;return false;
+         }
++        if(name=="l64-tree512"){
++            tree_enqueue=reinterpret_cast<decltype(tree_enqueue)>(
++                GetProcAddress(dll,"strata_htrc_tree_enqueue_v1"));
++            if(!tree_enqueue||candidate->leaf!=64){
++                err="HTRC tree selector requires its L64 extension";return false;
++            }
++        }
+         api=candidate;
+         std::fprintf(stderr,"HTRC module: %s ABI=1 leaf=%u pid=%lu\n",name.c_str(),api->leaf,(unsigned long)GetCurrentProcessId());
+         return true;
+@@ -883,7 +891,8 @@
+     // Graphs are mode-owned. Invalidating them does not touch model weights.
+     for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
+         if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
+-    std::fprintf(stderr,"HTRC decode: L%u true replacement of %d QSA layers, native QSA selector, lambda=%.6g rho=%.6g\n",d->api->leaf,d->n,lambda,rho);
++    std::fprintf(stderr,"HTRC decode: L%u true replacement of %d QSA layers, %s selector, lambda=%.6g rho=%.6g\n",d->api->leaf,d->n,
++                 d->tree_enqueue?"HTRC tree512 (QSA scores/top-k skipped)":"native QSA",lambda,rho);
+     htrc_decode_=d.release();return true;
+ #else
+     (void)lambda;(void)rho;err="HTRC decode unavailable";return false;
+@@ -2667,7 +2676,18 @@
+                 // (qsa_kv_resolve has work per slot then).
+                 bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
++                bool tree_owns_selection=false;
++#ifdef STRATA_HTRC_PREFILL
++                if(auto* h=static_cast<HtrcDecodeOwner*>(htrc_decode_)){
++                    tree_owns_selection=h->tree_enqueue!=nullptr;
++                    if(tree_owns_selection&&(T!=1||n!=1||tb!=0||batch_rec_||st.kv_mode!=0)){
++                        err="HTRC tree selector requires a resident committed single-token window";
++                        return false;
++                    }
++                }
++#endif
+                 auto idx_select = [&](cudaStream_t ns) {
++                    if(tree_owns_selection)return;
+                     if (batch_rec_) {
+                         const int n_rows = te - tb;
+                         if (stream_opt_ok) {
+@@ -3056,7 +3076,8 @@
+                 }
+                 stamp(l, 11, grp);
+                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
++                if(!tree_owns_selection)
++                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                 stamp(l, 12, grp);
+                 if (qbr) join(0);   // the query, for attention
+ #ifdef STRATA_HTRC_PREFILL
+@@ -3066,7 +3087,8 @@
+                     }
+                     HtrcPagesV1 pages{st.k_pool,st.v_pool,st.page_table,
+                          (int)s.page_size,(int)st.n_pages,(int)st.n_slots};
+-                    const auto e=d->api->enqueue(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,
++                    auto enqueue=tree_owns_selection?d->tree_enqueue:d->api->enqueue;
++                    const auto e=enqueue(d->layers[(size_t)qi],&pages,qcur_,tree_owns_selection?nullptr:sel_,step_,d->lambda,d->rho,
+                                                                     attn_,d->status((int)qi),d->position((int)qi));
+                     if(e!=cudaSuccess){err=std::string("HTRC CUDA Graph enqueue: ")+cudaGetErrorString(e);return false;}
+                 }else

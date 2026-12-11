@@ -1,0 +1,618 @@
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index cce8af673..fa55368bf 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -121,6 +121,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     endif()
+   endif()
+   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
++  option(STRATA_HTRC_PREFILL "Experimental native HTRC prefill bridge" OFF)
++  if(STRATA_HTRC_PREFILL)
++    if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT STRATA_GEOMETRY STREQUAL "q4_lite")
++      message(FATAL_ERROR "HTRC requires CUDA q4_lite geometry")
++    endif()
++    target_sources(strata_kernels PRIVATE
++      src/kernels/cuda/htrc/qsa_index.cu
++      src/kernels/cuda/htrc/far_attention.cu
++      src/kernels/cuda/htrc/prefill_bridge.cu
++      src/kernels/cuda/htrc/modular_prefill.cu)
++    add_executable(htrc_qsa_parity src/kernels/cuda/htrc/qsa_parity.cu)
++    target_link_libraries(htrc_qsa_parity PRIVATE strata_kernels CUDA::cudart)
++    add_executable(htrc_far_parity src/kernels/cuda/htrc/far_attention_parity.cu)
++    target_link_libraries(htrc_far_parity PRIVATE strata_kernels CUDA::cudart)
++  endif()
++
+   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+@@ -320,6 +336,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata_engine PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata_engine PRIVATE src/kernels/cuda/htrc)
++  endif()
+   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
+     target_include_directories(host_graph_launch_test PRIVATE include)
+@@ -486,6 +506,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
+   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
+   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata_prefill PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata_prefill PRIVATE src/kernels/cuda/htrc)
++  endif()
++
+   if(STRATA_ENABLE_HIP)
+     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
+     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
+@@ -552,6 +577,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+ 
+   add_executable(strata src/program/generate.cpp)
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata PRIVATE src/kernels/cuda/htrc)
++  endif()
+   strata_utf8_manifest(strata)
+   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index c78a852ea..8a17390a7 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -408,6 +408,8 @@ public:
+     }
+     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
+     cudaStream_t stream() const { return cs_; }
++    bool begin_htrc_decode(float lambda,float rho,std::string& err);
++    void end_htrc_decode();
+     int device() const { return device_; }
+     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
+     bool capture_all(std::string& err);
+@@ -754,6 +756,7 @@ private:
+     int64_t last_pos0_ = 0;
+     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
+     int64_t n_vocab_ = 0;
++    void* htrc_decode_ = nullptr; // opaque CUDA-only owner, stable class layout
+     cudaStream_t cs_ = nullptr;
+     cudaStream_t sh_cs_ = nullptr;
+     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 309004e39..6e065b4ef 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -78,6 +78,10 @@
+ #include "strata/kernels/kv_stream.hpp"
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/kernels/qsa_decode_attn.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "far_attention.cuh"
++#include <memory>
++#endif
+ #include "strata/kernels/qsa_select.hpp"
+ #include "strata/kernels/quantize_act.hpp"
+ #include "strata/kernels/rope.hpp"
+@@ -787,7 +791,82 @@ void Verifier::diag(std::FILE* f) const {
+ }
+ 
+ 
++#ifdef STRATA_HTRC_PREFILL
++namespace {
++struct HtrcDecodeOwner {
++    std::vector<std::unique_ptr<htrc_attn::Forest>> layers;
++    int *state=nullptr,*host=nullptr;
++    float lambda=0,rho=1;
++    int n=0;
++    ~HtrcDecodeOwner(){
++        layers.clear();
++        if(state)cudaFree(state);
++        if(host)cudaFreeHost(host);
++    }
++    int* position(int q) const {return state+q;}
++    int* status(int q) const {return state+n+q;}
++};
++}
++#endif
++bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err){
++#ifdef STRATA_HTRC_PREFILL
++    using namespace strata::kernels;
++    if(htrc_decode_||!g_||!ss_||!cs_||next_||lb_!=0||le_!=g_->n_layers||batch_rec_||
++       !(lambda>=0.f&&lambda<=1.f&&rho>=0.f)){
++        err="HTRC decode requires a fresh unsplit verifier";return false;
++    }
++    const auto s=shapes_of(*g_);
++    if(s.n_head!=htrc_attn::Q||s.n_head_kv!=htrc_attn::H||s.head_dim!=htrc_attn::D||s.page_size!=4||s.idx_top_k!=2048){
++        err="HTRC decode unsupported QSA geometry";return false;
++    }
++    const OnDevice on(device_);
++    auto d=std::make_unique<HtrcDecodeOwner>();
++    d->lambda=lambda;d->rho=rho;d->n=(int)g_->n_qsa_layers();
++    auto fail=[&](cudaError_t e,const char* what){
++        if(e==cudaSuccess)return false;
++        err=std::string("HTRC decode ")+what+": "+cudaGetErrorString(e);return true;
++    };
++    if(d->n<1){err="HTRC decode no QSA layer";return false;}
++    for(int i=0;i<d->n;++i){
++        const auto& k=ss_->qsa_states[i];
++        if(k.kv_mode!=0||k.kv_q4||k.kv_int8||k.kv_hybrid||k.kv_rot||
++           k.max_cells<1||k.max_cells>32768||k.n_pages!=k.n_slots||!k.k_pool||!k.v_pool||!k.page_table){
++            err="HTRC decode requires resident FP16 KV (all QSA layers, context <=32768)";return false;
++        }
++    }
++    const size_t bytes=(size_t)(2*d->n+htrc_attn::H*htrc_attn::D)*sizeof(int);
++    if(fail(cudaMalloc(&d->state,bytes),"state allocation")||
++       fail(cudaMallocHost(&d->host,(size_t)d->n*sizeof(int)),"status allocation")||
++       fail(cudaMemsetAsync(d->state,0,bytes,cs_),"state reset"))return false;
++    const float* zero=reinterpret_cast<float*>(d->state+2*d->n);
++    for(int i=0;i<d->n;++i){
++        constexpr int L=htrc_attn::L;
++        int capacity=(int)ss_->qsa_states[i].max_cells;
++        auto f=std::make_unique<htrc_attn::Forest>();
++        if(fail(f->init(capacity,(capacity+L-1)/L,64ull*1024*1024,zero,cs_),"forest allocation"))return false;
++        d->layers.push_back(std::move(f));
++    }
++    // Graphs are mode-owned. Invalidating them does not touch model weights.
++    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
++        if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
++    std::fprintf(stderr,"HTRC decode: true replacement of %d QSA layers, native QSA selector, lambda=%.6g rho=%.6g\n",d->n,lambda,rho);
++    htrc_decode_=d.release();return true;
++#else
++    (void)lambda;(void)rho;err="HTRC decode unavailable";return false;
++#endif
++}
++void Verifier::end_htrc_decode(){
++#ifdef STRATA_HTRC_PREFILL
++    if(!htrc_decode_)return;
++    const OnDevice on(device_);
++    if(cs_)(void)cudaStreamSynchronize(cs_);
++    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
++        if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
++    delete static_cast<HtrcDecodeOwner*>(htrc_decode_);htrc_decode_=nullptr;
++#endif
++}
+ Verifier::~Verifier() {
++    end_htrc_decode();
+ #if defined(STRATA_GPU_METAL)
+     strata::metal_engine::window_destroy(metal_);
+     metal_ = nullptr;
+@@ -2946,6 +3025,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                 stamp(l, 12, grp);
+                 if (qbr) join(0);   // the query, for attention
++#ifdef STRATA_HTRC_PREFILL
++                if(auto* d=static_cast<HtrcDecodeOwner*>(htrc_decode_)){
++                    if(T!=1||n!=1||tb!=0||qi<0||qi>=d->n){
++                        err="HTRC decode only supports committed one-token windows";return false;
++                    }
++                    htrc_attn::Pages pages{reinterpret_cast<const __half*>(st.k_pool),
++                         reinterpret_cast<const __half*>(st.v_pool),st.page_table,
++                         (int)s.page_size,(int)st.n_pages,(int)st.n_slots};
++                    const auto e=d->layers[(size_t)qi]->enqueue_graph(pages,qcur_,sel_,step_,d->lambda,d->rho,false,
++                                                                    attn_,d->status((int)qi),d->position((int)qi));
++                    if(e!=cudaSuccess){err=std::string("HTRC CUDA Graph enqueue: ")+cudaGetErrorString(e);return false;}
++                }else
++#endif
++                {
+                 const QsaAttnPools pools = qsa_attn_pools(st);
+                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
+                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+@@ -2959,6 +3052,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                 }
+                 }
++                }
+                 stamp(l, 13, grp);
+                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+@@ -4842,8 +4936,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     }
+ #endif
+     trace_ev("SYNC", -1, -1, 0);
++#ifdef STRATA_HTRC_PREFILL
++    auto* hd=static_cast<HtrcDecodeOwner*>(htrc_decode_);
++    if(hd){
++        auto e=cudaMemcpyAsync(hd->host,hd->status(0),(size_t)hd->n*sizeof(int),cudaMemcpyDeviceToHost,cs_);
++        if(e!=cudaSuccess){err="HTRC decode could not obtain GPU status";return false;}
++    }
++#endif
+     const cudaError_t se = cudaStreamSynchronize(cs_);
+     trace_ev("SYNCED", -1, -1, (int64_t) se);
++#ifdef STRATA_HTRC_PREFILL
++    if(se==cudaSuccess&&hd){
++        for(int j=0;j<hd->n;++j)if(hd->host[j]!=0){
++            err="HTRC decode rejected KV/selection at QSA layer "+std::to_string(j)+" token "+std::to_string(pos0);
++            return false;
++        }
++    }
++#endif
+     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
+     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 1dc4cd428..bc9903aa3 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -71,6 +71,12 @@
+ #include "strata/kernels/qsa_pattn.hpp"
+ #include "strata/kernels/qsa_prompt_attn.hpp"
+ #include "strata/kernels/qsa_select.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "prefill_bridge.hpp"
++#include "modular_prefill.hpp"
++#include <cmath>
++#include <cstdlib>
++#endif
+ #include "strata/kernels/qsa_two_pass.hpp"
+ #include "strata/kernels/qsa_two_pass_status.hpp"
+ #include "strata/prefill/gemm.hpp"
+@@ -4311,6 +4317,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                          (long long) g.n_layers, (long long) g.n_expert);
+     }
+     const bool kva_run = kva_why_not == nullptr;
++#ifdef STRATA_HTRC_PREFILL
++    htrc_bridge::Prefill htrc;
++    htrc_modular::Prefill modular;
++    const auto* hrequest=htrc_modules::active;
++    htrc_modules::Plan hplan;
++    if(hrequest&&!hrequest->resolve(hplan,err))return false;
++    const char* hmode=hrequest
++        ? (!hplan.experimental()?nullptr:hplan.replace?"replace":"check")
++        : std::getenv("STRATA_HTRC_PREFILL");
++    const bool hcheck=hmode&&std::string(hmode)=="check";
++    const bool hreplace=hmode&&std::string(hmode)=="replace";
++    const bool hactive=hcheck||hreplace;
++    float hlam=0.f,hrho=1.f;
++    if(hmode){
++        if(!hactive||pos0!=0||n<1||n>32768||LB!=0||LE!=(int64_t)g.n_layers||
++           hand_in_!=nullptr||next_!=nullptr||kva_run||kva.capture||
++           embd_rows!=nullptr||!tap_layers_.empty()||
++           (hreplace&&n<=2051)){
++            err="HTRC requires fresh one-stage text prefill; replace requires a sparse final row";return false;
++        }
++        if(hrequest){
++            hlam=hplan.lambda;hrho=hplan.rho;
++        }else if(hreplace){
++            const char* raw=std::getenv("STRATA_HTRC_LAMBDA");char* end=nullptr;
++            if(!raw||!*raw){err="HTRC replace requires explicit STRATA_HTRC_LAMBDA";return false;}
++            hlam=std::strtof(raw,&end);
++            if(*end||!std::isfinite(hlam)||hlam<=0.f||hlam>1.f){err="HTRC lambda must be in (0,1]";return false;}
++        }
++        if(const char* raw=hrequest?nullptr:std::getenv("STRATA_HTRC_RHO")){
++            char* end=nullptr;hrho=std::strtof(raw,&end);
++            if(end==raw||*end||!std::isfinite(hrho)||hrho<0.f){err="HTRC invalid rho";return false;}
++        }
++        std::fprintf(stderr,"HTRC: cold prefill, physical layer 3, last row per chunk, mode=%s\n",hmode);
++    }
++#endif
+     const int64_t kva_split = std::min<int64_t>(std::max<int64_t>(kva.split, 1), g.n_layers);
+     const int64_t kva_frontier = std::max<int64_t>(0, n - kva_suffix);
+     static KvaTap kva_capture;   // process-wide: one cold read at a time, so the per-layer position is enough
+@@ -5827,6 +5868,106 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         }
+                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                     pt.mark(kPfQsa, cs);
++
++#ifdef STRATA_HTRC_PREFILL
++                    if(hactive&&qsa_index==0){
++                        // Ordinary native QSA has already computed the original row.
++                        // Use its authoritative FP16 page storage; never duplicate a
++                        // full cache. Streamed mode uses the device alias of pinned
++                        // host KV with the native prefill identity table.
++                        if(l!=3||gated||st.kv_int8||st.kv_q4||st.kv_hybrid||st.kv_rot||
++                           (st.kv_mode!=0&&st.kv_mode!=1)||st.n_pages<1||
++                           st.n_pages>262144||st.n_slots<1||st.n_slots>st.n_pages||
++                           st.idx_pooled_rows<(p0+T)/4||
++                           p0+T>n||T<1||m.cap<strata::kernels::qsa_selection_width(p0+T,s)){
++                            err="HTRC unsupported QSA page layout or query row";return false;
++                        }
++                        htrc_attn::Pages hp;
++                        hp.k=reinterpret_cast<const __half*>(staged?st.host.k_pool:st.k_pool);
++                        hp.v=reinterpret_cast<const __half*>(staged?st.host.v_pool:st.v_pool);
++                        hp.table=staged?m.ident_table:st.page_table;
++                        hp.page_size=(int)s.page_size;hp.logical_pages=(int)st.n_pages;
++                        hp.physical_pages=(int)(staged?st.n_pages:st.n_slots);
++                        const int64_t t=T-1;
++                        const bool replacing=hreplace&&p0+T==n;
++                        if(hrequest){
++                            if(!modular.row((int)n,(int)p0,(int)(p0+T),s,st.idx_pooled,st.idx_dead,
++                                m.q_idx+t*kIdxQW,m.q+t*kQW,m.sel_ids+t*m.cap,
++                                m.steps_dev+t*strata::kernels::kStepCount,hp,m.attn+t*kQW,
++                                hplan,replacing,m.cs,err))return false;
++                        }else if(!htrc.row((int)n,(int)p0,(int)(p0+T),s,st.idx_pooled,st.idx_dead,
++                            m.q_idx+t*kIdxQW,m.q+t*kQW,m.sel_ids+t*m.cap,
++                            m.steps_dev+t*strata::kernels::kStepCount,hp,m.attn+t*kQW,
++                            replacing,hlam,hrho,m.cs,err))return false;
++                    }
++#endif
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++                    // HTRC research-only. Capture the native pre-gate result, not a new attention path.
++                    if (static const char* capture_base = std::getenv("STRATA_HTRC_CAPTURE");
++                        capture_base && *capture_base && qsa_index < 3) {
++                        const std::string htrc_path = std::string(capture_base) + ".layer-" + std::to_string(l) + ".raw";
++                        static int64_t htrc_prefix[3] = {}; // one isolated text trajectory
++                        int64_t& htrc_next = htrc_prefix[qsa_index];
++                        const int64_t hn = p0 + T, hb = hn / 4, ht = hn % 4;
++                        const int64_t hw = std::min<int64_t>(hn, 2051);
++                        const int64_t row = (T - 1) % m.sel_batch;
++                        const int32_t* hs = m.steps_host.data() + (T - 1) * strata::kernels::kStepCount;
++                        cudaStreamCaptureStatus hcap;
++                        if (hactive || s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 ||
++                            s.idx_n_head != 4 || s.idx_dim != 128 || s.idx_block != 4 || s.idx_top_k != 2048 ||
++                            gated || st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot ||
++                            !std::getenv("STRATA_SELECT_OLD") || !std::getenv("STRATA_PROMPT_ATTN_OLD") ||
++                            std::getenv("STRATA_IDX_FP16_CHECK") || std::getenv("STRATA_SELECT_TWO_PASS") ||
++                            p0 != htrc_next || T < 1 || hn < 2052 || hn > 32768 ||
++                            hb > st.idx_pooled_rows || hb + (ht != 0) > m.max_blocks || hw > m.cap ||
++                            hs[0] != hn-1 || hs[1] != hn || hs[2] != hb || hs[3] != hw ||
++                            cudaStreamIsCapturing(m.cs, &hcap) != cudaSuccess || hcap != cudaStreamCaptureStatusNone) {
++                            err = "HTRC capture refused: layer=" + std::to_string(l) +
++                                  " p0=" + std::to_string(p0) + " chunk=" + std::to_string(T) +
++                                  " prefix=" + std::to_string(hn) + " expected_p0=" + std::to_string(htrc_next) +
++                                  " step=" + std::to_string(hs[0]) + "," + std::to_string(hs[1]) +
++                                  "," + std::to_string(hs[2]) + "," + std::to_string(hs[3]) +
++                                  " expected_width=" + std::to_string(hw);
++                            return false;
++                        }
++                        std::vector<float> hk((size_t) T * 512), hv(hk.size()), hq(4096), ho(4096),
++                                           hiq(512), hik((size_t) hb * 128), hd(128, 0.f), hsc((size_t) hb + (ht != 0));
++                        std::vector<int32_t> hid((size_t) hw);
++                        auto hcopy = [&](void* dst, const void* src, size_t bytes) {
++                            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
++                        };
++                        // All previous operations for this layer are ordered on m.cs. In FP16 mode Kc/Vc
++                        // are exactly the token-major inputs to the native half-store; no FWHT rotation.
++                        bool hc_ok = hcopy(hk.data(), m.Kc, hk.size()*4) && hcopy(hv.data(), m.Vc, hv.size()*4) &&
++                                     hcopy(hq.data(), m.q + (T-1)*4096, hq.size()*4) &&
++                                     hcopy(ho.data(), m.attn + (T-1)*4096, ho.size()*4) &&
++                                     hcopy(hiq.data(), m.q_idx + (T-1)*512, hiq.size()*4) &&
++                                     hcopy(hik.data(), st.idx_pooled, hik.size()*4) &&
++                                     (!ht || hcopy(hd.data(), st.idx_dead, hd.size()*4)) &&
++                                     hcopy(hsc.data(), m.sel_scores + row*m.max_blocks, hsc.size()*4) &&
++                                     hcopy(hid.data(), m.sel_ids + (T-1)*m.cap, hid.size()*4);
++                        if (cudaStreamSynchronize(m.cs) != cudaSuccess || !hc_ok) {
++                            err = "HTRC capture: CUDA readback failed"; return false;
++                        }
++                        // Exclusive first create; never overwrite an earlier trajectory. A truncated
++                        // append is rejected by the reader. No writes to weights or KV state.
++                        std::FILE* hf = std::fopen(htrc_path.c_str(), p0 == 0 ? "wbx" : "ab");
++                        if (!hf) { err = "HTRC capture: cannot create/append local capture"; return false; }
++                        const int32_t hh[8] = {0x48545243, 2, (int32_t) l, (int32_t) p0,
++                                               (int32_t) T, (int32_t) hn, (int32_t) hb, (int32_t) hw};
++                        auto hwrite = [&](const void* src, size_t bytes) { return std::fwrite(src, 1, bytes, hf) == bytes; };
++                        const bool hw_ok = hwrite(hh, sizeof(hh)) && hwrite(tokens+c0, (size_t) T * sizeof(int64_t)) &&
++                                           hwrite(hk.data(), hk.size()*4) &&
++                                           hwrite(hv.data(), hv.size()*4) && hwrite(hq.data(), hq.size()*4) &&
++                                           hwrite(ho.data(), ho.size()*4) && hwrite(hiq.data(), hiq.size()*4) &&
++                                           hwrite(hik.data(), hik.size()*4) && hwrite(hd.data(), hd.size()*4) &&
++                                           hwrite(hsc.data(), hsc.size()*4) && hwrite(hid.data(), hid.size()*4);
++                        const int hclose = std::fclose(hf);
++                        if (!hw_ok || hclose != 0) { err = "HTRC capture: incomplete local write"; return false; }
++                        htrc_next = hn;
++                        std::fprintf(stderr, "HTRC capture: layer %d prefix %lld (FP16 KV)\n", (int) l, (long long) hn);
++                    }
++#endif
+                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+ #ifdef STRATA_WITH_LOOP
+@@ -8445,6 +8586,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+         }
+         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
+     }
++#ifdef STRATA_HTRC_PREFILL
++    if(hactive&&(hrequest?modular.seen():htrc.seen())!=n){err="HTRC requested but complete prefill trajectory was not observed";return false;}
++#endif
+     return true;
+ }
+ 
+@@ -10187,6 +10331,22 @@ bool Prefill::reserve_uploads(int64_t T) {
+ }
+ 
+ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++#ifdef STRATA_HTRC_PREFILL
++    if(htrc_modules::active?htrc_modules::active->experimental():std::getenv("STRATA_HTRC_PREFILL")!=nullptr){
++        const char* lm=std::getenv("STRATA_PREFILL_LAYER_MAJOR");
++        if(!lm||std::string(lm)!="0"||!std::getenv("STRATA_SELECT_OLD")||
++           !std::getenv("STRATA_PROMPT_ATTN_OLD")||
++           std::getenv("STRATA_SELECT_TWO_PASS")||std::getenv("STRATA_IDX_FP16_CHECK")||
++           std::getenv("STRATA_HTRC_CAPTURE")||std::getenv("STRATA_QSA_DUMP")){
++            err="HTRC requires ordinary prefill and old native score/attention; disable conflicting diagnostics";return false;
++        }
++#ifdef STRATA_WITH_LOOP
++        if(strata::kernels::loop_adapter().loaded()||cyc_!=nullptr){
++            err="HTRC prefill does not support loop/cyclic mode";return false;
++        }
++#endif
++    }
++#endif
+ #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
+ #endif
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index b3c1165bf..cac5c72f8 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -120,6 +120,9 @@
+ #include "strata/prefill/kva.hpp"
+ #include "strata/prefill/kva_floor.hpp"
+ #include "strata/prefill/prefill.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "attention_modules.hpp"
++#endif
+ #include "strata/prefill/pf_fused_override.hpp"
+ #include "strata/prefill/own_only_switches.hpp"
+ #include "strata/prefill/gp100_prompt_default.hpp"
+@@ -16954,7 +16957,17 @@ int main(int argc, char** argv) {
+             }
+         }
+         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
++#ifdef STRATA_HTRC_PREFILL
++        // Server requests choose attention explicitly. Process environment
++        // remains a startup-only option for the non-serve CLI.
++        if(std::getenv("STRATA_HTRC_PREFILL")){
++            std::fprintf(stderr,"HTRC serve: unset STRATA_HTRC_PREFILL; select attention per GEN request\n");
++            return 1;
++        }
++        std::printf("READY %lld stop hold holdb attn_prefill_switch attn_modules_v1\n",(long long)o.max_context);
++#else
++        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);
++#endif   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -19404,6 +19417,13 @@ int main(int argc, char** argv) {
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+             int req_penalty_last_n = 0;
+             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
++#ifdef STRATA_HTRC_PREFILL
++            htrc_modules::Request req_attention;
++            htrc_modules::Plan attention_plan;
++            bool htrc_completed=false;
++#else
++            bool unsupported_attention=false;
++#endif
+             std::string req_bias_text;
+             bool req_bias_present = false;
+             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+@@ -19468,6 +19488,13 @@ int main(int argc, char** argv) {
+                     if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
+                     const std::string key = tok.substr(0, eq);
+                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
++#ifdef STRATA_HTRC_PREFILL
++                    if(req_attention.consume(key,tok.substr(eq+1))) {}
++                    else
++#else
++                    if(key=="attention"||key.rfind("attn_",0)==0||key.rfind("htrc_",0)==0)unsupported_attention=true;
++                    else
++#endif
+                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
+                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+@@ -19530,6 +19557,16 @@ int main(int argc, char** argv) {
+                     // unknown keys are skipped: the ids start at the first token without '='
+                 }
+             }
++#ifdef STRATA_HTRC_PREFILL
++            std::string attention_error;
++            if(!req_attention.resolve(attention_plan,attention_error)){
++                std::printf("ERR attention: %s\n",attention_error.c_str());std::fflush(stdout);continue;
++            }
++#else
++            if(unsupported_attention){
++                std::printf("ERR attention switching not compiled\n");std::fflush(stdout);continue;
++            }
++#endif
+             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+ #ifdef STRATA_WITH_LOOP
+             if (req_loop_passes_set) {
+@@ -19591,6 +19628,42 @@ int main(int argc, char** argv) {
+                 continue;
+             }
+             const int64_t n = (int64_t) ids.size();
++#ifdef STRATA_HTRC_PREFILL
++            // Research A/B on one resident model. No cache/slot/snapshot state
++            // from a different attention policy can enter this request.
++            if(req_attention.experimental()){
++                if(attention_plan.decode&&(req_prefill_only||n+max_new>o.max_context)){
++                    std::printf("ERR HTRC decode needs a complete single-session generation within the context\n");
++                    std::fflush(stdout);continue;
++                }
++                if(geni||bgen_rewritten||multi_gpu||n_stages!=1||o.batch>0||
++                   o.prompt_cache!=0||o.conversation_cache_mib!=0||
++                   o.conversation_spill_mib!=0||conversations.enabled()||
++                   use_df2||use_mtp||o.spec!=2||o.suffix_draft!=0||o.lookup_max_t!=0||o.lookup_chain!=0||n<2||n>32769||
++                   (attention_plan.replace&&n-1<=2051)){
++                    std::printf("ERR experimental attention requires single-device uncached text serve, --spec 2 --suffix-draft 0 --lookup-max-t 0, no drafter, prefix <=32768 (replacement >2051)\n");
++                    std::fflush(stdout);continue;
++                }
++                const char* lm=std::getenv("STRATA_PREFILL_LAYER_MAJOR");
++                if(!attention_plan.decode&&(!lm||std::string(lm)!="0"||!std::getenv("STRATA_SELECT_OLD")||
++                   !std::getenv("STRATA_PROMPT_ATTN_OLD")||
++                   std::getenv("STRATA_SELECT_TWO_PASS")||std::getenv("STRATA_IDX_FP16_CHECK")||
++                   std::getenv("STRATA_HTRC_CAPTURE")||std::getenv("STRATA_QSA_DUMP"))){
++                    std::printf("ERR experimental attention requires ordinary native score/attention prefill settings\n");
++                    std::fflush(stdout);continue;
++                }
++#ifdef STRATA_WITH_LOOP
++                if(req_la.loaded()){
++                    std::printf("ERR experimental attention cannot run with a loaded loop adapter\n");
++                    std::fflush(stdout);continue;
++                }
++#endif
++                req_ckpt=0;req_pin=0;
++            }
++            std::fprintf(stderr,"attention request preset=%s index=%s op=%s lambda=%.9g rho=%.9g\n",
++                         req_attention.name(),attention_plan.selector.c_str(),attention_plan.op.c_str(),
++                         attention_plan.lambda,attention_plan.rho);
++#endif
+             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
+             uint64_t bandit_key = 0;
+             if (use_df2 && o.draft_auto) {
+@@ -20919,6 +20992,9 @@ int main(int argc, char** argv) {
+                                      "whole prompt through the batched path, none of it through the verify windows\n");
+             }
+             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
++#ifdef STRATA_HTRC_PREFILL
++                if(req_attention.experimental())return false;
++#endif
+                 if (no_short || b - a > req_short_read) return false;
+                 if (sp.embd_rows != nullptr)
+                     for (int64_t i = a; i < b; ++i)
+@@ -21597,7 +21673,19 @@ int main(int argc, char** argv) {
+                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                 think_before(q));
+ #endif
++#ifdef STRATA_HTRC_PREFILL
++                        if(!attention_plan.decode&&req_attention.experimental()&&(q!=0||r!=n-1||htrc_completed)){
++                            e="HTRC request did not receive a complete cold prefill span";return false;
++                        }
++                        if(attention_plan.decode)run_ok=sp.run(ids.data()+q,r-q,q,e);
++                        else {
++                            htrc_modules::Scope scope(req_attention);
++                            run_ok=sp.run(ids.data()+q,r-q,q,e);
++                        }
++                        if(req_attention.experimental()&&run_ok)htrc_completed=true;
++#else
+                         run_ok = sp.run(ids.data() + q, r - q, q, e);
++#endif
+                     }
+                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
+                         kva_floors.note(ids.data(), sp.kva_floor());
+@@ -22349,6 +22437,14 @@ int main(int argc, char** argv) {
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
+             tr("prompt done (slots refilled)");
++#ifdef STRATA_HTRC_PREFILL
++            if(req_attention.experimental()&&!cancelled&&((!attention_plan.decode&&!htrc_completed)||resume!=0||at!=n-1)){
++                // No decode on partial/incorrect policy state. This exceptional
++                // path follows upstream's fatal prefill error semantics.
++                std::printf("ERR experimental attention prefill was not completed from token zero\n");
++                std::fflush(stdout);return 1;
++            }
++#endif
+             if (il_parts > 0)
+                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+                                      "them\n", (long long) il_parts + 1, il_ms);
+@@ -22367,6 +22463,19 @@ int main(int argc, char** argv) {
+             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
+             // tokens from merge_at on, the last one's output its first token)
+             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
++#ifdef STRATA_HTRC_PREFILL
++            struct DecodeOwnerScope {
++                strata::core::Verifier* v=nullptr;
++                ~DecodeOwnerScope(){if(v)v->end_htrc_decode();}
++            } htrc_decode_scope;
++            if(attention_plan.decode&&!cancelled){
++                if(merge_T!=0||!ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err)){
++                    std::printf("ERR HTRC decode setup: %s\n",merge_T?"merged first window unsupported":err.c_str());
++                    std::fflush(stdout);continue;
++                }
++                htrc_decode_scope.v=&ver;
++            }
++#endif
+             int64_t p = merge_T > 0 ? merge_at : n - 1;
+             int32_t x = (int32_t) ids[(size_t) p];
+             // (the drafter writes max_t - 1 drafts: 8 rows with --pipeline-windows 2)

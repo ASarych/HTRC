@@ -1,5 +1,9 @@
 # HTRC — Hierarchical Tilted Routed Collapse
 
+> **Research Preview (2026-12-11):** [Technical article](docs/HTRC_RESEARCH_ARTICLE.md) · [LLM code and benchmarks](llm/README.md) · [import provenance](llm/RESEARCH_PREVIEW_IMPORTS.md).
+>
+> **LLM research snapshot (2026-12-10):** [HTRC for language models](llm/README.md) — measured 128K Inkling-2-Mini inference and Qwen4 sparse-attention comparisons on a 16 GiB GPU.
+
 **Experimental attention research for long video sequences on consumer GPUs.**
 HTRC explores approximate attention using routed exact key blocks and compact
 statistics for the remaining keys. This release includes the original hierarchical
