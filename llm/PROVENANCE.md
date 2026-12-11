@@ -22,3 +22,23 @@ Original blobs for the three edited files:
 ## December 11 research preview extension
 
 See [import manifest](RESEARCH_PREVIEW_IMPORTS.md) for exact source blobs. Separate measured streaming and selector fixtures are retained without replacing the older live-model overlay. No fresh compiler/GPU execution.
+
+## Bonsai v5 and Inkling update
+
+Source commit: ASarych/ComfyNodes@9cd30481c39d998ef5467be4f61a6e00e702bce6. Bonsai source prefix experiments/htrc_llm/bonsai25_htrc_20261210/; host PrismML-Eng/llama.cpp@bf8c069fde8c4a1b89f054cdde98577a54c557a9. Inkling source prefix experiments/htrc_llm/inkling2_htrc_20261210/.
+
+| Public file | Original blob | Treatment |
+|---|---|---|
+| bonsai25/fattn-htrc.cuh | 708e6bd027f0c20ae24fcd04959e281826c6fdd3 | exact copy |
+| bonsai25/prism_llama_htrc.patch | a035ea40dd2ddb8b354852a39ba2f3ac2e2d7cd9 | exact copy |
+| bonsai25/bench_synthetic_256k.py | — | synthetic public fixture; distinct from the historical corpus |
+| results/BONSAI25.md | bf3a1cefca42d8bf505c1d52974df91fc84f436d | public summary; score totals and prefill corrected against JSON |
+| bonsai25/evidence/results_books_256k.metrics.json | 86ae9e3decb75fba79c0ccf2611b8fc592d1579a | numeric fields, scores only |
+| bonsai25/evidence/results_books_256k_v5.metrics.json | 91d1b8d8b42e31c63ce573a9c7101b26d1c8d347 | numeric fields, scores only |
+| bonsai25/evidence/results_books_256k_v5_p64.metrics.json | 79b3a6fc329ae3c641d2db003829e7d91c42ec93 | numeric fields, scores only |
+| inkling2-mini/ink_htrc.cuh | 6525a9d25722376898f61c76b64f564c25024f48 | exact copy |
+| inkling2-mini/ink_runner_htrc.patch | 5572aa5660ba3496117716990d56e8070f6fe0c9 | exact copy |
+| inkling2-mini/run_inkling_suite.py | 7f3e2df41f02d1f2a177831aed17a5b12d481281 | preserve latest draft counters; portable paths |
+| results/INKLING2_MINI.md | 851af4011a49b487bc0374f1bc3a174c634551ca | add measured SF4 and DFlash profiles separately |
+
+No original books, generated reasoning, private paths, unbuilt Prism refresh/MoE patches or model weights imported. New GPU/compiler/runtime tests UNRUN. Numeric Bonsai score totals recomputed from stored frac_content; 24/25 native and v5, 23/25 v1. Source narrative 27/28 not used as verified result.

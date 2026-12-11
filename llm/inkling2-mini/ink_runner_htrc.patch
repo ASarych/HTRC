@@ -8,7 +8,52 @@
  #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
  #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
  #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
-@@ -2992,6 +2993,7 @@
+@@ -1772,9 +1773,13 @@
+         const size_t sf4_dn_off_const = 16u + (size_t)(2 * F) * (D / 2) + (size_t)(2 * F) * (D / 16);
+         const size_t sf4_body_const   = sf4_dn_off_const + (size_t)D * (F / 2) + (size_t)D * (F / 16);
+ 
+-        // Estimate expert bytes & check which GGUF_RAW experts need SF4 repack (exotic 1-2 bit quants)
++        // Estimate expert bytes & check which GGUF_RAW experts need SF4 repack (exotic 1-2 bit quants, or opt-in STRATA_INK_REPACK_SF4=fat|all|outer)
++        const char* rsf4_env = std::getenv("STRATA_INK_REPACK_SF4");
++        const std::string rsf4_mode = (rsf4_env && rsf4_env[0]) ? std::string(rsf4_env) : std::string();
+         std::vector<uint8_t> need_sf4_repack(n_total, 0);
+         std::vector<size_t> eff_bytes(n_total, 0);
++        int n_repack_sf4 = 0;
++        size_t saved_repack_bytes = 0;
+         for (int di = 0; di < n_total; ++di) {
+             const auto& e = dir[di];
+             if (e.gu_code_id == FMT_GGUF_RAW) {
+@@ -1784,12 +1789,28 @@
+                     InkGgufExpertHeader gh{};
+                     std::memcpy(&gh, tmp.data(), sizeof(gh));
+                     const bool gpu_ok = ink_gguf_has_gpu_kernel(gh.gu_type) && ink_gguf_has_gpu_kernel(gh.dn_type);
++                    const int il = di / man.c.n_experts;
++                    const bool is_fat = (gh.gu_type == 8 || gh.gu_type == 13 || gh.gu_type == 14 ||
++                                         gh.dn_type == 8 || gh.dn_type == 13 || gh.dn_type == 14);
++                    const bool is_outer = (il < man.c.core_start || il >= man.c.core_end);
++                    bool want_repack = !gpu_ok;
++                    if (rsf4_mode == "all" || rsf4_mode == "1") want_repack = true;
++                    else if (rsf4_mode == "fat" && is_fat) want_repack = true;
++                    else if (rsf4_mode == "outer" && is_outer && is_fat) want_repack = true;
+                     for (int ee = 0; ee < man.c.n_experts && (di + ee) < n_total; ++ee) {
+-                        need_sf4_repack[di + ee] = gpu_ok ? 0 : 1;
++                        need_sf4_repack[di + ee] = want_repack ? 1 : 0;
+                     }
+                 }
+             }
+             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const : (size_t)e.body_bytes;
++            if (need_sf4_repack[di]) {
++                ++n_repack_sf4;
++                if ((size_t)e.body_bytes > sf4_body_const) saved_repack_bytes += ((size_t)e.body_bytes - sf4_body_const);
++            }
++        }
++        if (n_repack_sf4 > 0 && !rsf4_mode.empty()) {
++            std::fprintf(stderr, "[InkCUDA] STRATA_INK_REPACK_SF4=%s: repacking %d/%d GGUF experts to native SF4 (saved %.2f GiB)\n",
++                         rsf4_mode.c_str(), n_repack_sf4, n_total, (double)saved_repack_bytes / 1073741824.0);
+         }
+ 
+         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
+@@ -2992,6 +3013,7 @@
  
      // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
      InkKvVisitDesc kv_desc[kInkVisits]{};
@@ -16,7 +61,7 @@
      void* host_kv_raw_k[kInkVisits]   = {};
      void* host_kv_raw_v[kInkVisits]   = {};
      void* host_kv_raw_ksc[kInkVisits] = {};
-@@ -4051,6 +4053,7 @@
+@@ -4051,6 +4073,7 @@
                  INK_CK(cudaHostAlloc(&h_ep_y,   MB * kInkHidden * sizeof(float),   cudaHostAllocPortable));
              }
          }
@@ -24,7 +69,7 @@
      }
  
      // Elastic Global KV Cache Growth: starts compact (4K..8K) and grows in 8K-token chunks up to max_ctx!
-@@ -5780,6 +5783,9 @@
+@@ -5780,6 +5803,9 @@
                  elastic_kv.write_tier2_kv_batch(visit, d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, p_min, p_max, M, st);
              }
          }
@@ -34,7 +79,7 @@
  
          // 7. RelPos Table + Fused Sink Flash-GQA (Adaptive Split-K 16/32 for M==1 (#6591), O(1)-VRAM KV-Tiled TC for prefill M>=128 (#6609/#6605)!)
          prof_mark_end(2); prof_mark_start();
-@@ -5910,16 +5916,23 @@
+@@ -5910,16 +5936,23 @@
                  dim3 gsp(kInkKVHeads, n_sp, M);
                  // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                  bool tc_done = false;

@@ -1,0 +1,459 @@
+{
+  "source_commit": "9cd30481c39d998ef5467be4f61a6e00e702bce6",
+  "source_blob": "86ae9e3decb75fba79c0ccf2611b8fc592d1579a",
+  "redaction": "Question text, generated answer and reasoning omitted; numeric measurements and per-question score fields retained. Matched/total group counts recomputed from frac_content.",
+  "runs": {
+    "htrc": {
+      "mode": "htrc",
+      "ctx": 262144,
+      "ctk": "q8_0",
+      "ctv": "q4_0",
+      "reasoning": "on",
+      "htrc_cfg": {
+        "page": 32,
+        "budget": 4096,
+        "recent": 1024,
+        "sink": 128,
+        "lambda": 1
+      },
+      "corpus_tokens": 244988,
+      "load_s": 6.6913793087005615,
+      "prefill": {
+        "prompt_n": 245082,
+        "cache_n": 0,
+        "prompt_ms": 449324.563,
+        "prompt_tps": 545.4453644013224,
+        "wall_s": 456.64573788642883
+      },
+      "pass_count": 9,
+      "total_questions": 11,
+      "avg_gen_tps": 71.92811784597569,
+      "total_gen_tok": 4920,
+      "matched_groups": 23,
+      "total_groups": 25,
+      "results": [
+        {
+          "id": "Q01",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 245082,
+            "prompt_ms": 449324.563,
+            "prompt_per_token_ms": 1.8333641923927502,
+            "prompt_per_second": 545.4453644013224,
+            "predicted_n": 447,
+            "predicted_ms": 6337.242,
+            "predicted_per_token_ms": 14.20906278026906,
+            "predicted_per_second": 70.37761852869119
+          },
+          "wall_s": 456.64573788642883
+        },
+        {
+          "id": "Q02",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 67,
+            "prompt_ms": 412.468,
+            "prompt_per_token_ms": 6.156238805970149,
+            "prompt_per_second": 162.43684358544178,
+            "predicted_n": 468,
+            "predicted_ms": 6515.997,
+            "predicted_per_token_ms": 13.952884368308352,
+            "predicted_per_second": 71.66976903150814
+          },
+          "wall_s": 7.864426612854004
+        },
+        {
+          "id": "Q03",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 63,
+            "prompt_ms": 411.929,
+            "prompt_per_token_ms": 6.538555555555555,
+            "prompt_per_second": 152.93897734803812,
+            "predicted_n": 328,
+            "predicted_ms": 4552.668,
+            "predicted_per_token_ms": 13.922532110091742,
+            "predicted_per_second": 71.82601498725583
+          },
+          "wall_s": 5.937008619308472
+        },
+        {
+          "id": "Q04",
+          "pass_content": true,
+          "frac_content": "3/3",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 73,
+            "prompt_ms": 438.198,
+            "prompt_per_token_ms": 6.002712328767123,
+            "prompt_per_second": 166.59135824444658,
+            "predicted_n": 383,
+            "predicted_ms": 5302.945,
+            "predicted_per_token_ms": 13.882054973821988,
+            "predicted_per_second": 72.03544445586368
+          },
+          "wall_s": 6.661891937255859
+        },
+        {
+          "id": "Q05",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 64,
+            "prompt_ms": 409.428,
+            "prompt_per_token_ms": 6.3973125,
+            "prompt_per_second": 156.31564035679045,
+            "predicted_n": 484,
+            "predicted_ms": 6725.926,
+            "predicted_per_token_ms": 13.925312629399587,
+            "predicted_per_second": 71.81167321793312
+          },
+          "wall_s": 8.039607048034668
+        },
+        {
+          "id": "Q06",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 48,
+            "prompt_ms": 366,
+            "prompt_per_token_ms": 7.625,
+            "prompt_per_second": 131.14754098360655,
+            "predicted_n": 428,
+            "predicted_ms": 5929.341,
+            "predicted_per_token_ms": 13.88604449648712,
+            "predicted_per_second": 72.01474835061772
+          },
+          "wall_s": 7.209184885025024
+        },
+        {
+          "id": "Q07",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 57,
+            "prompt_ms": 321.977,
+            "prompt_per_token_ms": 5.648719298245614,
+            "prompt_per_second": 177.03127863170351,
+            "predicted_n": 428,
+            "predicted_ms": 5945.952,
+            "predicted_per_token_ms": 13.924946135831382,
+            "predicted_per_second": 71.81356324437196
+          },
+          "wall_s": 7.202057123184204
+        },
+        {
+          "id": "Q08",
+          "pass_content": false,
+          "frac_content": "2/3",
+          "pass_with_reasoning": false,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 58,
+            "prompt_ms": 316.85,
+            "prompt_per_token_ms": 5.462931034482759,
+            "prompt_per_second": 183.05191731103045,
+            "predicted_n": 452,
+            "predicted_ms": 6270.319,
+            "predicted_per_token_ms": 13.903146341463415,
+            "predicted_per_second": 71.92616516001817
+          },
+          "wall_s": 7.533305883407593
+        },
+        {
+          "id": "Q09",
+          "pass_content": false,
+          "frac_content": "1/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 52,
+            "prompt_ms": 359.842,
+            "prompt_per_token_ms": 6.920038461538462,
+            "prompt_per_second": 144.5078673417778,
+            "predicted_n": 453,
+            "predicted_ms": 6290.079,
+            "predicted_per_token_ms": 13.916103982300884,
+            "predicted_per_second": 71.85919286546321
+          },
+          "wall_s": 7.573822259902954
+        },
+        {
+          "id": "Q10",
+          "pass_content": true,
+          "frac_content": "3/3",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 65,
+            "prompt_ms": 411.528,
+            "prompt_per_token_ms": 6.3312,
+            "prompt_per_second": 157.94794035885772,
+            "predicted_n": 462,
+            "predicted_ms": 6408.965,
+            "predicted_per_token_ms": 13.902310195227766,
+            "predicted_per_second": 71.93049111674037
+          },
+          "wall_s": 7.759410381317139
+        },
+        {
+          "id": "Q11",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 81,
+            "prompt_ms": 362.913,
+            "prompt_per_token_ms": 4.480407407407408,
+            "prompt_per_second": 223.1939886419059,
+            "predicted_n": 587,
+            "predicted_ms": 8122.189,
+            "predicted_per_token_ms": 13.860390784982936,
+            "predicted_per_second": 72.14803792425909
+          },
+          "wall_s": 9.44981575012207
+        }
+      ]
+    },
+    "base": {
+      "mode": "baseline",
+      "ctx": 262144,
+      "ctk": "q8_0",
+      "ctv": "q4_0",
+      "reasoning": "on",
+      "htrc_cfg": null,
+      "corpus_tokens": 244988,
+      "load_s": 6.096184730529785,
+      "prefill": {
+        "prompt_n": 245082,
+        "cache_n": 0,
+        "prompt_ms": 449347.921,
+        "prompt_tps": 545.4170110647958,
+        "wall_s": 468.128214597702
+      },
+      "pass_count": 10,
+      "total_questions": 11,
+      "avg_gen_tps": 23.893109174536143,
+      "total_gen_tok": 4844,
+      "matched_groups": 24,
+      "total_groups": 25,
+      "results": [
+        {
+          "id": "Q01",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 245082,
+            "prompt_ms": 449347.921,
+            "prompt_per_token_ms": 1.833459499269632,
+            "prompt_per_second": 545.4170110647958,
+            "predicted_n": 425,
+            "predicted_ms": 17820.403,
+            "predicted_per_token_ms": 42.02925235849056,
+            "predicted_per_second": 23.79295238160439
+          },
+          "wall_s": 468.128214597702
+        },
+        {
+          "id": "Q02",
+          "pass_content": false,
+          "frac_content": "1/2",
+          "pass_with_reasoning": false,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 67,
+            "prompt_ms": 421.292,
+            "prompt_per_token_ms": 6.287940298507462,
+            "prompt_per_second": 159.0345888362466,
+            "predicted_n": 523,
+            "predicted_ms": 21912.463,
+            "predicted_per_token_ms": 41.97789846743295,
+            "predicted_per_second": 23.822059619678534
+          },
+          "wall_s": 23.267159461975098
+        },
+        {
+          "id": "Q03",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 63,
+            "prompt_ms": 411.292,
+            "prompt_per_token_ms": 6.528444444444444,
+            "prompt_per_second": 153.17584587105998,
+            "predicted_n": 413,
+            "predicted_ms": 17295.696,
+            "predicted_per_token_ms": 41.979844660194175,
+            "predicted_per_second": 23.820955224929946
+          },
+          "wall_s": 18.731356859207153
+        },
+        {
+          "id": "Q04",
+          "pass_content": true,
+          "frac_content": "3/3",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 73,
+            "prompt_ms": 439.577,
+            "prompt_per_token_ms": 6.021602739726028,
+            "prompt_per_second": 166.06874336009392,
+            "predicted_n": 329,
+            "predicted_ms": 13750.681,
+            "predicted_per_token_ms": 41.92280792682927,
+            "predicted_per_second": 23.853364062478068
+          },
+          "wall_s": 15.13414192199707
+        },
+        {
+          "id": "Q05",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 64,
+            "prompt_ms": 406.51,
+            "prompt_per_token_ms": 6.35171875,
+            "prompt_per_second": 157.43770140955942,
+            "predicted_n": 561,
+            "predicted_ms": 23494.686,
+            "predicted_per_token_ms": 41.954796428571434,
+            "predicted_per_second": 23.835177026839172
+          },
+          "wall_s": 24.833240509033203
+        },
+        {
+          "id": "Q06",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 48,
+            "prompt_ms": 362.077,
+            "prompt_per_token_ms": 7.543270833333334,
+            "prompt_per_second": 132.56848681357832,
+            "predicted_n": 284,
+            "predicted_ms": 11861.82,
+            "predicted_per_token_ms": 41.91455830388693,
+            "predicted_per_second": 23.858058881352104
+          },
+          "wall_s": 13.133116006851196
+        },
+        {
+          "id": "Q07",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 57,
+            "prompt_ms": 322.629,
+            "prompt_per_token_ms": 5.660157894736843,
+            "prompt_per_second": 176.67351663985568,
+            "predicted_n": 326,
+            "predicted_ms": 13612.905,
+            "predicted_per_token_ms": 41.88586153846154,
+            "predicted_per_second": 23.874404471345386
+          },
+          "wall_s": 14.899598121643066
+        },
+        {
+          "id": "Q08",
+          "pass_content": true,
+          "frac_content": "3/3",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 58,
+            "prompt_ms": 321.454,
+            "prompt_per_token_ms": 5.5423103448275866,
+            "prompt_per_second": 180.43017041318507,
+            "predicted_n": 483,
+            "predicted_ms": 20207.362,
+            "predicted_per_token_ms": 41.92398755186722,
+            "predicted_per_second": 23.85269289479745
+          },
+          "wall_s": 21.483217000961304
+        },
+        {
+          "id": "Q09",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 52,
+            "prompt_ms": 367.273,
+            "prompt_per_token_ms": 7.062942307692309,
+            "prompt_per_second": 141.58405327916833,
+            "predicted_n": 435,
+            "predicted_ms": 18199.872,
+            "predicted_per_token_ms": 41.93518894009217,
+            "predicted_per_second": 23.84632155654721
+          },
+          "wall_s": 19.481184244155884
+        },
+        {
+          "id": "Q10",
+          "pass_content": true,
+          "frac_content": "3/3",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 65,
+            "prompt_ms": 418.086,
+            "prompt_per_token_ms": 6.432092307692308,
+            "prompt_per_second": 155.47040561032898,
+            "predicted_n": 489,
+            "predicted_ms": 20465.235,
+            "predicted_per_token_ms": 41.93695696721311,
+            "predicted_per_second": 23.845316215523546
+          },
+          "wall_s": 21.79357624053955
+        },
+        {
+          "id": "Q11",
+          "pass_content": true,
+          "frac_content": "2/2",
+          "pass_with_reasoning": true,
+          "timings": {
+            "cache_n": 245030,
+            "prompt_n": 81,
+            "prompt_ms": 365.678,
+            "prompt_per_token_ms": 4.5145432098765435,
+            "prompt_per_second": 221.50635258342038,
+            "predicted_n": 576,
+            "predicted_ms": 24115.154,
+            "predicted_per_token_ms": 41.93939826086956,
+            "predicted_per_second": 23.843928178936782
+          },
+          "wall_s": 25.424665927886963
+        }
+      ]
+    }
+  }
+}

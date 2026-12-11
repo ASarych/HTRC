@@ -54,3 +54,16 @@ Measured marginal latency cost of spilling **1 GiB** from VRAM to Host RAM:
 - `STRATA_INK_HTRC_SINK=128` (default `128`) — unconditional initial sink tokens.
 - `STRATA_INK_HTRC_RECENT=1024` (default `1024`) — unconditional recent exact window (covers full `rel_extent=1024`).
 - `STRATA_INK_HTRC_ONLY_HOST=1` (default `0`) — apply HTRC only when `kv.host_cap > 0`.
+
+## 6. Later measured profiles: SF4 repack and speculative decoding
+
+| Profile | Short Q&A decode | 4K decode / prefill | 16K decode / prefill | 64K decode / prefill | 128K |
+|---|---:|---:|---:|---:|---:|
+| E: SF4=all + HTRC + turbo-max | 65.65 | 42.68 / 955.9 | — | 39.88 / 677.8 | not measured |
+| F: SF4=all + DFlash 2 + turbo-max | 14.9 warmup | 64.42 / 787.2 | 36.14 / 708.4 | — | — |
+
+Rates are tokens/s. All reported 4K/16K/64K retrieval cases passed 9/9. Profile E used page32, budget4096, all 64K global KV in host RAM, 2670 GPU / 402 host experts (1.80 GB host expert storage), saved 2.85 GiB through on-load SF4 (NVFP4) repacking, and took 58.7 s to load. At 64K, 39.88 tok/s is 6.31× dense host KV and 19% above the earlier dense VRAM-KV profile. These are combined profile comparisons, not isolated HTRC speedups. The old 128K result is unchanged; no SF4 128K measurement was recorded.
+
+Profile F uses DFlash 2 (551 MB draft model), not HTRC. Draft acceptance: 81/100 at 4K and 82/83 at 16K. Do not attribute these results to HTRC. SF4 repack and DFlash are external engine capabilities, not supplied by the HTRC header alone.
+
+Source: ComfyNodes@9cd30481c39d998ef5467be4f61a6e00e702bce6, source report blob 851af4011a49b487bc0374f1bc3a174c634551ca. All figures are historical; no new reproduction.

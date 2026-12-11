@@ -33,3 +33,7 @@ python run_inkling_suite.py --exe PATH_TO_EXE --gguf PATH_TO_GGUF --tokenizer PA
 This command illustrates the harness interface, not an exact replay of the turbo-max profile. Supply matching runtime-specific turbo options separately. Repeat with HTRC disabled and otherwise matched settings for ablation.
 
 See [full measured results](../results/INKLING2_MINI.md). Contexts beyond 128K and broader quality tasks remain unverified.
+
+## Later profile E (SF4)
+
+The external host must support STRATA_INK_REPACK_SF4=all and turbo-max. See the updated [results](../results/INKLING2_MINI.md#6-later-measured-profiles-sf4-repack-and-speculative-decoding): 39.88 tok/s at 64K and 42.68 at 4K, 9/9 fixture facts. The latest harness also parses DFlash draft counts, which are not HTRC results.

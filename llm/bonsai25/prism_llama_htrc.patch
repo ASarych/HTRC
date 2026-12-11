@@ -1,0 +1,108 @@
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index e4b08aa..4b78549 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -3,8 +3,18 @@
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
++#include "fattn-htrc.cuh"
+ #include "fattn.cuh"
+ 
++std::atomic<bool> & ggml_cuda_htrc_dirty_flag() {
++    static std::atomic<bool> flag{false};
++    return flag;
++}
++
++bool ggml_cuda_htrc_consume_dirty() {
++    return ggml_cuda_htrc_dirty_flag().exchange(false, std::memory_order_acq_rel);
++}
++
+ template <int DKQ, int DV, int ncols2, ggml_type type_KV = GGML_TYPE_F16>
+ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+@@ -611,6 +621,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_htrc::manager().try_run(ctx, dst)) {
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cuda/fattn.cuh b/ggml/src/ggml-cuda/fattn.cuh
+index f9a7e15..fa2a3d1 100644
+--- a/ggml/src/ggml-cuda/fattn.cuh
++++ b/ggml/src/ggml-cuda/fattn.cuh
+@@ -5,3 +5,5 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
++
++bool ggml_cuda_htrc_consume_dirty();
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 9ce0270..1c6ccc3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5800,7 +5800,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         // the same nodes: skip the scan of the nodes
+         const bool graph_compatible = (cgraph->uid != 0 && cgraph->uid == graph->uid) || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
++            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph) || ggml_cuda_htrc_consume_dirty();
+ 
+             if (!graph->warmup_complete) {
+                 // Warmup: need at least 2 calls with no property change on the 2nd call
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 2ac1dc5..a99c115 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1813,6 +1813,24 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    // O(1) fast path for single-token, single-sequence contiguous causal decode (avoids 256K scalar cell loop).
++    if constexpr (causal && !swa && !is_2d && !alibi) {
++        if (n_stream == 1 && n_tps == 1 && ubatch->n_tokens == 1) {
++            const llama_seq_id seq_id = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++            const uint32_t n_used = cells.get_used();
++            if (n_used > 0 &&
++                n_used == cells.used_max_p1() &&
++                cells.has_only_seq(seq_id) &&
++                cells.seq_pos_max(seq_id) <= ubatch->pos[0]) {
++                const uint32_t n_keep = std::min<uint32_t>(n_used, static_cast<uint32_t>(n_kv));
++                std::fill_n(data, n_keep, mask_keep);
++                std::fill_n(data + n_keep, static_cast<uint32_t>(n_kv) - n_keep, mask_drop);
++                return;
++            }
++        }
++    }
++
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index fddd31a..73be937 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -359,6 +359,18 @@ public:
+         return seq_pos[seq_id].rbegin()->first;
+     }
+ 
++    bool has_only_seq(llama_seq_id seq_id) const {
++        if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || seq_pos[seq_id].empty()) {
++            return false;
++        }
++        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++            if (s != seq_id && !seq_pos[s].empty()) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     // note: call only if the cell is not empty
+     llama_pos pos_get(uint32_t i) const {
+         assert(i < pos.size());

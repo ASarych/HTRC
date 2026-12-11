@@ -4,7 +4,7 @@
 
 ## Abstract
 
-Long-context inference is constrained by attention computation and movement of keys and values between GPU memory and host RAM. Hierarchical Tilted Routed Collapse (HTRC) is a family of research methods that route selected blocks to direct evaluation and, in the original hierarchical and video variants, approximate the remaining contribution with local softmax statistics. The video and causal implementations are distinct. On an RTX 5070 Ti (16 GiB), Flat FP8 Leaf reduced denoising time from 124.6 to 113.3 s and runtime memory reserve from 6.22 to 2.80 GiB in a paired 124-frame FastH3 Trim experiment. A separate 260-frame Flat run completed where native VSA failed memory admission. Inkling-2-Mini with host KV sustained 31.94 decode tokens/s at 128K and recovered nine of nine target facts in a retrieval fixture. Native Qwen4 sparse attention remains faster in the measured 8K–32K profile. We release mathematical references, selected kernels, harnesses and recorded positive and negative results. Equal quality, universal acceleration and independent reproduction are not established.
+Long-context inference is constrained by attention computation and movement of keys and values between GPU memory and host RAM. Hierarchical Tilted Routed Collapse (HTRC) is a family of research methods that route selected blocks to direct evaluation and, in the original hierarchical and video variants, approximate the remaining contribution with local softmax statistics. The video and causal implementations are distinct. On an RTX 5070 Ti (16 GiB), Flat FP8 Leaf reduced denoising time from 124.6 to 113.3 s and runtime memory reserve from 6.22 to 2.80 GiB in a paired 124-frame FastH3 Trim experiment. A separate 260-frame Flat run completed where native VSA failed memory admission. On Ternary-Bonsai-2.5-27B, HTRC v5 increased decode throughput from 23.89 to 74.04 tok/s (3.10×) on a 244,988-token book corpus, with 10/11 questions and 24/25 automatic answer groups in both configurations. Inkling-2-Mini with SF4 repack and host KV achieved 39.88 tok/s at 64K, while an earlier profile sustained 31.94 tok/s at 128K; both passed nine-fact retrieval fixtures. Native Qwen4 sparse attention remains faster in the measured 8K–32K profile. We release mathematical references, selected kernels, harnesses and recorded positive and negative results. Equal quality, universal acceleration and independent reproduction are not established.
 
 ## 1. Motivation and scope
 
@@ -91,6 +91,21 @@ At 40,704 tokens, the 8K-direct-key Leaf64 group=1 relative L2 errors against FP
 
 ## 4. Autoregressive decoding
 
+### 4.0 Bonsai 2.5: resident KV and native 256K context
+
+Ternary-Bonsai-2.5-27B PTQ1_0 (5.57 GiB GGUF, dense hybrid with 48 Gated DeltaNet layers and 16 global attention layers) ran fully in VRAM on the same RTX 5070 Ti using Prism llama.cpp. The v5 path uses a two-level macro-page selector, half2 box scoring, adjacent-page halo, six-head shared-KV DP4A/half2 split-K attention and a contiguous causal-mask CPU fast path. The quality-oriented configuration uses page32, budget8192, macro_k160, halo0.12, recent1024 and sink128.
+
+| 244,988-token historical fixture (Q8_0/Q4_0 KV) | Decode tok/s | Prefill tok/s | Questions | Answer groups |
+|---|---:|---:|---:|---:|
+| Native | 23.89 | 545.42 | 10/11 | 24/25 |
+| HTRC v1, budget4096 | 71.93 | 545.45 | 9/11 | 23/25 |
+| HTRC v5, page32 budget8192 | **74.04** | 547.97 | **10/11** | **24/25** |
+| HTRC v5, page64 budget8192 | 72.82 | 545.97 | 10/11 | 24/25 |
+
+Non-redistributed Russian text corpus with 11 questions, native 262144-token slot, reasoning budget384, prefix reuse on follow-ups. Decode throughput is aggregate generated tokens / generation time. The 3.10× ratio is for the complete v5 profile, not an isolated attention-kernel ablation. Automatic scoring is substring matching of accepted answer groups. The aggregate scores match, but the failed question differs; no universal quality parity follows. The development narrative's 27/28 figure is not supported by the raw automatic scorer, whose per-question fractions sum to 24/25. We publish redacted numeric logs instead of book text or generated reasoning.
+
+Separate llama-bench at 245K (Q8_0/Q4_0): native tg128 24.06 tok/s, v5 tg256 budget6144 77.05 tok/s, budget8192 75.46 tok/s; at 128K, native tg128 36.90 and v5 tg256 budget6144 81.71 tok/s. Different generation lengths limit these profile comparisons. [Bonsai report](../llm/results/BONSAI25.md) · [source and harness](../llm/bonsai25/).
+
 ### 4.1 Inkling-2-Mini
 
 The looped model has eight global attention visits out of 48. The global path uses coordinate bounds of K, normalized GQA group pooling, selected middle pages, exact recent 1024 tokens and sink 128 tokens. Absence of RoPE and relative-bias behavior are model-specific. Coordinate-wise extrema bound the unscaled dot product by sum_i max(q_i kmin_i, q_i kmax_i). Ranking by this bound does not guarantee exact token top-k or bounded output error. The page-bounds idea is known in Quest; the contribution here is model-specific integration and interaction with KV placement.
@@ -105,6 +120,8 @@ December 10, RTX 5070 Ti, CUDA 13.2, Windows, Strata, Inkling-2-Mini Q4_K_M and 
 | 128K | not measured | 31.94 | 9/9 |
 
 64K/128K use page=32, middle budget=4096 and turbo-max, whereas 4K/32K use page=64 and budget=2048. The 5.17× at 64K is a profile ratio, not an isolated HTRC ablation. Dense VRAM KV at 64K ran at 33.44 tok/s with 9/9 recall and different expert placement. Untuned HTRC recovered only 1/9 facts at 64K and 7/9 at 128K within output budget. Tuned recall is one fixture, not general accuracy. No measured dense 128K or full-model 1M result is claimed.
+
+Later profile E adds on-load SF4 (NVFP4) expert repack, saving 2.85 GiB and raising GPU expert count from 2191 to 2670. With HTRC page32/budget4096 and turbo-max, measured decode was 65.65 tok/s on a short query, 42.68 at 4K and 39.88 at 64K; prefill was 955.9 at 4K and 677.8 at 64K. Both retrieval tests passed 9/9. At 64K the combined profile was 6.31× dense host KV and 19% above the earlier dense VRAM KV profile; SF4 and turbo confound isolated attribution. No new 128K result. A separate SF4 + DFlash 2 profile achieved 64.42 at 4K and 36.14 at 16K, both 9/9; these are not HTRC results.
 
 [Implementation](../llm/inkling2-mini/) · [full report](../llm/results/INKLING2_MINI.md).
 
@@ -156,10 +173,10 @@ Rejected kernels are not recommended paths. Adaptive UVA/DMA, KV lookahead, prio
 
 ## 7. Reproducibility and next steps
 
-Install the CPU reference with python -m pip install -e . and run python -m unittest discover -s tests -v. Those tests cover mathematical identities and dispatch, not CUDA. [Reproducibility notes](REPRODUCIBILITY.md) document dependencies and host integration. LLM overlays need external Strata with pinned preimages. [Provenance](../llm/PROVENANCE.md) and [import manifest](../llm/RESEARCH_PREVIEW_IMPORTS.md) identify source snapshots. Raw private QKV, original video inputs and model weights are not redistributed. All figures are prior recorded measurements on one GPU, not new independent reproduction.
+Install the CPU reference with python -m pip install -e . and run python -m unittest discover -s tests -v. Those tests cover mathematical identities and dispatch, not CUDA. [Reproducibility notes](REPRODUCIBILITY.md) document dependencies and host integration. LLM overlays need compatible external Strata or Prism llama.cpp with matching preimages. [Provenance](../llm/PROVENANCE.md) and [import manifest](../llm/RESEARCH_PREVIEW_IMPORTS.md) identify source snapshots. Raw private QKV, original video inputs and model weights are not redistributed. All figures are prior recorded measurements on one GPU, not new independent reproduction.
 
 Next steps: public clean-environment benchmark inputs; multi-scene/multi-seed video comparisons with matched quality and memory; ablations of FP8, grouping, exact budget, warmup and memory policy; LLM retrieval, reasoning and perplexity with fixed expert placement, KV format and turbo mode; separate prefill, decode, full pipeline, peak VRAM/RAM and PCIe measurements; additional GPUs and software versions; expanded related-work review. Differentiable backward and [VSA-to-HTRC fine-tuning](HTRC_VSA_FINETUNING_DESIGN.md) are proposals, not training results.
 
 ## Conclusion
 
-HTRC has measurable workload-specific advantages rather than universal dense/sparse replacement guarantees. Its strongest findings are long-video feasibility on a 16 GiB GPU and sustained host-KV decode throughput for Inkling-2-Mini. Separate mathematical, video, causal, streaming and selector implementations permit independent replication, improvement and rejection of individual claims.
+HTRC has measurable workload-specific advantages rather than universal dense/sparse replacement guarantees. Its strongest findings are long-video feasibility on a 16 GiB GPU, a 3.10× Bonsai v5 decode profile ratio at 245K with matching aggregate fixture scores, and sustained host-KV decode throughput for Inkling-2-Mini. Separate mathematical, video, causal, streaming and selector implementations permit independent replication, improvement and rejection of individual claims.

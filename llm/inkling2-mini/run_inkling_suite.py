@@ -161,6 +161,8 @@ def run_gen(proc, ids, max_new=128):
     prompt_ms = float(parts[3])
     decode_ms = float(parts[4])
     reason = parts[5]
+    drafts_acc = int(parts[6]) if len(parts) > 6 else 0
+    drafts_off = int(parts[7]) if len(parts) > 7 else 0
     reused = int(parts[8]) if len(parts) > 8 else 0
     prefill_tps = (prompt_len / (prompt_ms / 1000.0)) if prompt_ms > 0 else 0.0
     decode_tps_engine = ((max(1, n_gen - 1)) / (decode_ms / 1000.0)) if decode_ms > 0 and n_gen > 1 else 0.0
@@ -176,6 +178,8 @@ def run_gen(proc, ids, max_new=128):
         "decode_tps_wall": round(decode_tps_wall, 2),
         "wall_s": round(t_end - t0, 2),
         "reason": reason,
+        "drafts_acc": drafts_acc,
+        "drafts_off": drafts_off,
         "reused": reused,
         "pp_last": pp_last,
     }
@@ -308,7 +312,7 @@ def main():
         del r["gen_ids"]
         print(
             f"[n73_{length}] p={r['prompt_len']} gen={r['n_gen']} pf={r['prefill_tps']} tok/s ({r['prompt_ms']}ms) "
-            f"dec={r['decode_tps_engine']} tok/s ({r['decode_ms']}ms) facts={r['facts_found']}/{r['facts_total']} missing={missing}",
+            f"dec={r['decode_tps_engine']} tok/s ({r['decode_ms']}ms) drafts={r['drafts_acc']}/{r['drafts_off']} facts={r['facts_found']}/{r['facts_total']} missing={missing}",
             flush=True
         )
         print("  TEXT:", text.replace("\n", " | ")[:400], flush=True)

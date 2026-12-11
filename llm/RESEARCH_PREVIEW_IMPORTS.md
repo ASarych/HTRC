@@ -34,3 +34,7 @@ Negative findings retained as reports, not rejected kernels:
 - RT overlap: be941de82b0882065efac8907f81309499fee4f2 / source report 84944247cff8649799a949e3dc5f541ce11c7a6d (local SDK path may be omitted).
 
 Excluded from the measured preview: GPU-unrun adaptive DMA, lookahead, priority replay and VMM candidates; ternary-weight work; rejected WMMA/RT implementations; raw private captures, model weights and unrelated files. No changes to default attention or validated overlay. New CPU/compiler/GPU verification is UNRUN. Historical reports retain their individual scope and results.
+
+## Additional measured LLM models
+
+See [Bonsai and Inkling update provenance](PROVENANCE.md#bonsai-v5-and-inkling-update) for source identities, public edits and numeric evidence. The newer Prism refresh and MoE candidates remain excluded (GPU UNRUN).
