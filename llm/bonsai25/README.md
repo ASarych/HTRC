@@ -1,6 +1,6 @@
 # Bonsai 2.5 / Prism llama.cpp: measured HTRC v5
 
-[Measured results](../results/BONSAI25.md), including 74.04 tok/s at 245K corpus tokens versus 23.89 native on RTX 5070 Ti 16 GiB, with equal aggregate automatic fixture scores.
+[Measured results](../results/BONSAI25.md), including 74.04 tok/s at 245K corpus tokens versus 23.89 native on RTX 5070 Ti 16 GiB, with equal aggregate automatic fixture scores. A separate December run measured **141.8 tok/s with built-in MTP at ~3.5K** and **128.9 tok/s with HTRC v5 + MTP at ~13K**. These are decode-only measurements at different context lengths, not 256K results.
 
 ## Integration
 

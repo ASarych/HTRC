@@ -41,6 +41,22 @@ Logs preserve timing, token counts, and per-question scores, omitting generated 
 
 v5 combines a two-level macro-page selector (16 leaf pages per macro-page, half2 box scoring), adjacent-page halo, six-head shared-KV DP4A/half2 split-K attention and a contiguous causal-mask CPU fast path. Page32, budget8192, macro_k160, halo0.12, recent1024, sink128 and lambda1 are the reported quality-oriented settings. Speed improvement is for the complete v5 profile, not an isolated selector ablation. This is sparse block selection, not a proof of exact dense attention.
 
-[Source, pinned host patch and benchmark harness](../bonsai25/README.md). No new GPU/build run accompanies publication. Newer Prism refresh and MoE-cache candidates are not included in this measured configuration.
+[Source, pinned host patch and benchmark harness](../bonsai25/README.md). No new GPU/build run accompanies publication. These implementation notes describe the 245K test above, not the newer MTP configuration below.
 
 The public synthetic runner is a separate fixture. The measurements above are unchanged historical results, not synthetic-run results.
+
+## December 11: built-in MTP speculative decode
+
+Live results on RTX 5070 Ti 16 GiB, Windows, December Prism `cefef7c9`, Bonsai 2.5 27B `PTQ1_0-mtp.gguf`, Q8_0/Q4_0 KV, temperature 0 and reasoning off. On the ~3.5K-token text-analysis fixture (400 generated tokens), the reported decode rates were:
+
+| Mode | Decode tok/s | vs. no speculation |
+|---|---:|---:|
+| No speculation | 90.7 | 1.00× |
+| N-gram (`ngram-mod`) | 84.2 | 0.93× |
+| MTP, draft max 3 | 131.7 | 1.45× |
+| MTP, draft max 5 | 141.8 | 1.56× |
+| MTP, draft max 8 | 135.5 | 1.49× |
+
+The MTP rows use `--spec-type draft-mtp` and `--spec-draft-p-min 0.1`. On a separate ~13K retrieval fixture, **HTRC v5 (budget 4096) + MTP (draft max 5) reached 128.9 tok/s**, versus a cited earlier reference of 80.4 tok/s. It passed all six retrieval checks and the arithmetic check. The 13K comparison is not a matched ablation of MTP alone.
+
+These are decode rates, excluding prefill and startup. They do not replace the 245K result above: MTP at 245K/256K was not verified by this evidence. [Numeric summary from the pinned live report](../bonsai25/evidence/mtp_decode_20261211.metrics.json). No prompts, source text or generated responses are included.

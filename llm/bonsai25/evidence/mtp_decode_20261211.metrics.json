@@ -1,0 +1,79 @@
+{
+  "observed_date": "2026-12-11",
+  "evidence_kind": "summary_transcribed_from_pinned_live_report_not_raw_log",
+  "source_commit": "ca9b34958816883616c60ba34b33d42d25fac49a",
+  "source_blob": "0acfbd3a51807296a4d17d7bbe6f064c1cc64e5f",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "vram_gib": 16,
+    "os": "Windows"
+  },
+  "runtime": {
+    "prism_sha": "cefef7c9d1415814ef2d00ca721ee1b8a6984d55",
+    "binary": "llama-cli.exe",
+    "model": "Ternary Bonsai 2.5 27B PTQ1_0-mtp.gguf",
+    "model_sha256": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+    "kv_key": "q8_0",
+    "kv_value": "q4_0",
+    "temperature": 0,
+    "reasoning": false
+  },
+  "workloads": [
+    {
+      "id": "text_analysis_approx_3p5k",
+      "prompt_tokens_approx": 3500,
+      "generation_tokens_reported": 400,
+      "decode_profiles": [
+        {
+          "mode": "none",
+          "tok_s": 90.7
+        },
+        {
+          "mode": "ngram-mod",
+          "tok_s": 84.2
+        },
+        {
+          "mode": "draft-mtp",
+          "draft_n_max": 3,
+          "draft_p_min": 0.1,
+          "tok_s": 131.7
+        },
+        {
+          "mode": "draft-mtp",
+          "draft_n_max": 5,
+          "draft_p_min": 0.1,
+          "tok_s": 141.8
+        },
+        {
+          "mode": "draft-mtp",
+          "draft_n_max": 8,
+          "draft_p_min": 0.1,
+          "tok_s": 135.5
+        }
+      ]
+    },
+    {
+      "id": "retrieval_approx_13k",
+      "prompt_tokens_approx": 13000,
+      "decode_comparison": {
+        "reference_tok_s": 80.4,
+        "reference_note": "Earlier same-workload reference cited by source; not an isolated matched MTP ablation",
+        "tok_s": 128.9,
+        "mode": "draft-mtp",
+        "draft_n_max": 5,
+        "htrc_version": 5,
+        "htrc_budget": 4096
+      },
+      "quality_fixture": {
+        "facts_passed": 6,
+        "facts_total": 6,
+        "arithmetic_passed": true
+      }
+    }
+  ],
+  "limits": [
+    "Decode only; excludes prefill, model load and end-to-end latency",
+    "No new MTP measurement at 245K/256K reported here",
+    "Prompts, dataset, answers and raw transcripts excluded. No raw run log is republished."
+  ]
+}
