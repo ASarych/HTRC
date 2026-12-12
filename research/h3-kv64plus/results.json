@@ -1,0 +1,71 @@
+{
+  "profile": {
+    "gpu": "RTX 5070 Ti 16 GiB",
+    "width": 864,
+    "height": 480,
+    "frames": 243,
+    "seed": 424243,
+    "dense_steps": 2,
+    "flat_steps": 6,
+    "sampler": "res_multistep",
+    "scheduler": "simple"
+  },
+  "view_copy_reference": {
+    "request_to_saved_latent_s": 114.903,
+    "pre_sampler_s": 12.862,
+    "step_s": [
+      10.386,
+      9.832,
+      14.942,
+      13.495,
+      13.394,
+      12.861,
+      12.893,
+      13.443
+    ],
+    "flat_six_steps_s": 81.028,
+    "dense_calls": 84,
+    "flat_calls": 252,
+    "kv_slice_hits": null
+  },
+  "kv64plus_cold": {
+    "request_to_saved_latent_s": 211.309,
+    "pre_sampler_s": 79.438,
+    "step_s": [
+      55.268,
+      9.244,
+      11.96,
+      10.842,
+      10.794,
+      10.78,
+      10.813,
+      10.755
+    ],
+    "flat_six_steps_s": 65.944,
+    "dense_calls": 84,
+    "flat_calls": 252,
+    "kv_slice_hits": 4788
+  },
+  "kv64plus_warmed": {
+    "request_to_saved_latent_s": 101.173,
+    "pre_sampler_s": 15.531,
+    "step_s": [
+      10.555,
+      9.659,
+      11.267,
+      10.682,
+      10.591,
+      10.633,
+      10.586,
+      10.646
+    ],
+    "flat_six_steps_s": 64.404,
+    "dense_calls": 84,
+    "flat_calls": 252,
+    "kv_slice_hits": 4788
+  },
+  "warm_file_read_s": 16.02,
+  "warm_run_observed_min_free_ram_mib": 7390,
+  "warm_run_observed_min_free_vram_mib": 5981,
+  "latent_validation": "Both candidate runs match reference video and audio tensors bit-for-bit."
+}
