@@ -1,0 +1,32 @@
+{
+  "pre_sha256": {
+    "engine/cmake/strata_gpu_engine.cmake": "53a30034c923df487e7a75240550e9019283f35cecc31be5828b7e9bf32c79fc",
+    "engine/include/strata/core/verify.hpp": "73bd83de44104558a9d8db0e7e1d994bbc88028f57e0130afe2c08256e2524ec",
+    "engine/src/core/verify.cpp": "5d3427f564228e2a59a30eabac3cca756f2332f7efb9be412eccaff870e01160",
+    "engine/src/prefill/prefill.cpp": "9fe752e664124e65f880968696a523b77e9a14cda7ec5f0b09d5c393f08613b7",
+    "engine/src/program/generate.cpp": "4524659970fda39645c8cf8daae1d8ac2a7c8f0730c1999d6b5bc461dadd3db9"
+  },
+  "post_sha256": {
+    "engine/cmake/strata_gpu_engine.cmake": "02478ffd34d891bf5d094397c03e87eafb39fac508c32b69a8c3bb4ac35274cf",
+    "engine/include/strata/core/verify.hpp": "0baae5d2bc6e2fb19a2d362e56f8936eb5664881b76cac8fb18fd84f070b025e",
+    "engine/src/core/verify.cpp": "5b9659f014070d4536026bed161cbd68b4938d6ef3f4e188c667f44a2380dcc2",
+    "engine/src/prefill/prefill.cpp": "44f7bea9949c5614a11e2c510f4ed5c00fc166eecfc669e91d526941754e3ba5",
+    "engine/src/program/generate.cpp": "efac7cb5e7da991af6cf9d0d2e97d9bd8a03024b71c1c42aa8afcf957dcee032",
+    "engine/src/program/strata_live.hpp": "e84e372defd478d390661a1ff9b7ae8224aa238b73e69f68a7bbddb19a8ee752",
+    "engine/src/program/strata_live_test.cpp": "63f58a81e6cbb91a5a359c243001638001c09af59633f8e054ff5603bb214e15",
+    "engine/src/kernels/cuda/htrc/attention_modules.hpp": "7bcab15e3600fffbe9ec528e3805e10ddb636e9a5d9190348157491107916f4e",
+    "engine/src/kernels/cuda/htrc/attention_modules_test.cpp": "28b128658b453881215bf210aeaa0a05c91312f54e836034f394989ddc99087c",
+    "engine/src/kernels/cuda/htrc/attention_switch.hpp": "092961275d306568112904dcf5d002e29e13b7c2abd3a2a66e35921968638bd2",
+    "engine/src/kernels/cuda/htrc/attention_switch_test.cpp": "df69e47b15e4631d6715e04d9aad574a58692552d166e8c946bb81f5c92013cd",
+    "engine/src/kernels/cuda/htrc/far_attention.cu": "c941f257848747515615ff702233f7e8e098557809202fef6847264b39a74b7d",
+    "engine/src/kernels/cuda/htrc/far_attention.cuh": "1ce7be2e193dabe8365a0e696612dbd8035edc45c874b65578062eb7704a25ef",
+    "engine/src/kernels/cuda/htrc/far_attention_parity.cu": "deebf4f2ff5b5748a82a13d4cd6f75d4b5eceff6d0b91f6c0368c48841facdad",
+    "engine/src/kernels/cuda/htrc/modular_prefill.cu": "e71f1ee2c87e91f15b93b45cf4f65e6660b781ef3b3407ddf3f1e82cf57cfad0",
+    "engine/src/kernels/cuda/htrc/modular_prefill.hpp": "f42418384754b0fc33f84e8d414f03fccc9224ad6fbc1b41fe882481f5a878f0",
+    "engine/src/kernels/cuda/htrc/prefill_bridge.cu": "c36c5e017b7faece6eeb9058bbda4721c93249c4e73aaaee0abba10d0af04726",
+    "engine/src/kernels/cuda/htrc/prefill_bridge.hpp": "5541bd57822ac34bda10ac0c7c722b06064b995cec0c9e7031d0953a64456058",
+    "engine/src/kernels/cuda/htrc/qsa_index.cu": "ed16f8853576d03aef5402d50a2917078531110024350f9c47a597905029c3c6",
+    "engine/src/kernels/cuda/htrc/qsa_index.cuh": "076f4fed33e74433722c5f332c4260f19a68e049c68a1abe5ae553e698aef103",
+    "engine/src/kernels/cuda/htrc/qsa_parity.cu": "8a69072fd873d9c47ed528600a98075870dec8e94c7b5bd62e2e28346e6c408e"
+  }
+}

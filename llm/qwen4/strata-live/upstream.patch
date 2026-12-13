@@ -1,0 +1,3039 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -121,6 +121,22 @@
+     endif()
+   endif()
+   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
++  option(STRATA_HTRC_PREFILL "Experimental native HTRC prefill bridge" OFF)
++  if(STRATA_HTRC_PREFILL)
++    if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT STRATA_GEOMETRY STREQUAL "q4_lite")
++      message(FATAL_ERROR "HTRC requires CUDA q4_lite geometry")
++    endif()
++    target_sources(strata_kernels PRIVATE
++      src/kernels/cuda/htrc/qsa_index.cu
++      src/kernels/cuda/htrc/far_attention.cu
++      src/kernels/cuda/htrc/prefill_bridge.cu
++      src/kernels/cuda/htrc/modular_prefill.cu)
++    add_executable(htrc_qsa_parity src/kernels/cuda/htrc/qsa_parity.cu)
++    target_link_libraries(htrc_qsa_parity PRIVATE strata_kernels CUDA::cudart)
++    add_executable(htrc_far_parity src/kernels/cuda/htrc/far_attention_parity.cu)
++    target_link_libraries(htrc_far_parity PRIVATE strata_kernels CUDA::cudart)
++  endif()
++
+   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+@@ -320,6 +336,10 @@
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata_engine PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata_engine PRIVATE src/kernels/cuda/htrc)
++  endif()
+   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
+     target_include_directories(host_graph_launch_test PRIVATE include)
+@@ -486,6 +506,11 @@
+   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
+   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
+   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata_prefill PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata_prefill PRIVATE src/kernels/cuda/htrc)
++  endif()
++
+   if(STRATA_ENABLE_HIP)
+     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
+     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
+@@ -552,6 +577,10 @@
+   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+ 
+   add_executable(strata src/program/generate.cpp)
++  if(STRATA_HTRC_PREFILL)
++    target_compile_definitions(strata PRIVATE STRATA_HTRC_PREFILL=1)
++    target_include_directories(strata PRIVATE src/kernels/cuda/htrc)
++  endif()
+   strata_utf8_manifest(strata)
+   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -408,6 +408,8 @@
+     }
+     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
+     cudaStream_t stream() const { return cs_; }
++    bool begin_htrc_decode(float lambda,float rho,std::string& err);
++    void end_htrc_decode();
+     int device() const { return device_; }
+     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
+     bool capture_all(std::string& err);
+@@ -754,6 +756,7 @@
+     int64_t last_pos0_ = 0;
+     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
+     int64_t n_vocab_ = 0;
++    void* htrc_decode_ = nullptr; // opaque CUDA-only owner, stable class layout
+     cudaStream_t cs_ = nullptr;
+     cudaStream_t sh_cs_ = nullptr;
+     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -33,6 +33,9 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include <filesystem>
++#include <fstream>
++#include "htrc_hot_v1.h"
+ #include <intrin.h>
+ #endif
+ 
+@@ -78,6 +81,10 @@
+ #include "strata/kernels/kv_stream.hpp"
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/kernels/qsa_decode_attn.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "far_attention.cuh"
++#include <memory>
++#endif
+ #include "strata/kernels/qsa_select.hpp"
+ #include "strata/kernels/quantize_act.hpp"
+ #include "strata/kernels/rope.hpp"
+@@ -787,7 +794,128 @@
+ }
+ 
+ 
++#ifdef STRATA_HTRC_PREFILL
++namespace {
++struct HtrcDecodeOwner {
++    HMODULE dll=nullptr;
++    const HtrcModuleV1* api=nullptr;
++    HtrcEnqueueInt8V1 enqueue_int8=nullptr;
++    std::vector<void*> layers;
++    int exact_budget=2048;
++    bool open(std::string& err){
++        wchar_t buf[32768]{};
++        DWORD count=GetModuleFileNameW(nullptr,buf,32768);
++        if(!count||count>=32768){err="HTRC executable path unavailable";return false;}
++        auto folder=std::filesystem::path(buf).parent_path()/"attention-modules";
++        std::ifstream selector(folder/"active.txt", std::ios::binary);
++        std::string name;
++        if(!selector||!std::getline(selector,name)||name.size()>33){
++            err="HTRC module selector missing or too long";return false;
++        }
++        if(!name.empty()&&name.back()=='\r')name.pop_back();
++        if(name.empty()||name.size()>32||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos){
++            err="HTRC invalid module name";return false;
++        }
++        if(name=="l64-k1024")exact_budget=1024;
++        else if(name=="l64-k512")exact_budget=512;
++        auto path=folder/("htrc-"+name+".dll");
++        dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++        if(!dll){err="HTRC cannot load "+name+" (Windows "+std::to_string(GetLastError())+")";return false;}
++        auto fn=reinterpret_cast<HtrcQueryV1>(GetProcAddress(dll,"strata_htrc_query_v1"));
++        const auto* candidate=fn?fn():nullptr;
++        if(!candidate||candidate->version!=1||candidate->bytes!=sizeof(HtrcModuleV1)||
++           candidate->queries!=16||candidate->kv_heads!=2||candidate->head_dim!=256||candidate->page_size!=4||
++           candidate->leaf<4||candidate->leaf>(name=="flat256"?256:128)||(name=="flat256"&&candidate->leaf!=256)||(candidate->leaf&(candidate->leaf-1))||
++           !candidate->create||!candidate->enqueue||!candidate->destroy){
++            err="HTRC incompatible module "+name;return false;
++        }
++        api=candidate;
++        enqueue_int8=reinterpret_cast<HtrcEnqueueInt8V1>(GetProcAddress(dll,"strata_htrc_enqueue_int8_v1"));
++        std::fprintf(stderr,"HTRC module: %s ABI=1 leaf=%u pid=%lu\n",name.c_str(),api->leaf,(unsigned long)GetCurrentProcessId());
++        return true;
++    }
++
++    int *state=nullptr,*host=nullptr;
++    float lambda=0,rho=1;
++    int n=0;
++    ~HtrcDecodeOwner(){
++        if(api)for(void* f:layers)api->destroy(f);
++        if(state)cudaFree(state);
++        if(host)cudaFreeHost(host);
++        if(dll)FreeLibrary(dll);
++    }
++    int* position(int q) const {return state+q;}
++    int* status(int q) const {return state+n+q;}
++};
++}
++#endif
++bool Verifier::begin_htrc_decode(float lambda,float rho,std::string& err){
++#ifdef STRATA_HTRC_PREFILL
++    using namespace strata::kernels;
++    if(htrc_decode_||!g_||!ss_||!cs_||next_||lb_!=0||le_!=g_->n_layers||batch_rec_||
++       !(lambda>=0.f&&lambda<=1.f&&rho>=0.f)){
++        err="HTRC decode requires a fresh unsplit verifier";return false;
++    }
++    const auto s=shapes_of(*g_);
++    if(s.n_head!=16||s.n_head_kv!=2||s.head_dim!=256||s.page_size!=4||s.idx_top_k!=2048){
++        err="HTRC decode unsupported QSA geometry";return false;
++    }
++    const OnDevice on(device_);
++    auto d=std::make_unique<HtrcDecodeOwner>();
++    if(!d->open(err))return false;
++    d->lambda=lambda;d->rho=rho;d->n=(int)g_->n_qsa_layers();
++    auto fail=[&](cudaError_t e,const char* what){
++        if(e==cudaSuccess)return false;
++        err=std::string("HTRC decode ")+what+": "+cudaGetErrorString(e);return true;
++    };
++    if(d->n<1){err="HTRC decode no QSA layer";return false;}
++    static_assert(KV_Q8_GROUP==64, "HTRC INT8 scale layout mismatch");
++    const bool int8=ss_->qsa_states[0].kv_int8;
++#ifdef STRATA_KV_FP8
++    if(int8&&qsa_pools_fp8(qsa_attn_pools(ss_->qsa_states[0]))){
++        err="HTRC INT8 does not support FP8 KV";return false;
++    }
++#endif
++    if(int8&&!d->enqueue_int8){err="HTRC module does not support INT8 KV";return false;}
++    for(int i=0;i<d->n;++i){
++        const auto& k=ss_->qsa_states[i];
++        if(k.kv_mode!=0||k.kv_q4||k.kv_int8!=int8||k.kv_hybrid||k.kv_rot||
++           k.max_cells<1||k.max_cells>1048576||k.n_pages!=k.n_slots||!k.page_table||
++           (int8?(!k.k_q||!k.v_q||!k.k_scale||!k.v_scale):(!k.k_pool||!k.v_pool))){
++            err="HTRC decode requires resident FP16 or plain INT8 KV (all QSA layers, context <=1048576)";return false;
++        }
++    }
++    const size_t bytes=(size_t)(2*d->n+2*256)*sizeof(int);
++    if(fail(cudaMalloc(&d->state,bytes),"state allocation")||
++       fail(cudaMallocHost(&d->host,(size_t)d->n*sizeof(int)),"status allocation")||
++       fail(cudaMemsetAsync(d->state,0,bytes,cs_),"state reset"))return false;
++    const float* zero=reinterpret_cast<float*>(d->state+2*d->n);
++    for(int i=0;i<d->n;++i){
++        int capacity=(int)ss_->qsa_states[i].max_cells;
++        void* f=nullptr; if(fail(d->api->create(&f,capacity,zero,cs_),"forest allocation"))return false; d->layers.push_back(f);
++    }
++    // Graphs are mode-owned. Invalidating them does not touch model weights.
++    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
++        if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
++    std::fprintf(stderr,"HTRC decode: L%u true replacement of %d QSA layers, native QSA selector, exact_budget=%d, lambda=%.6g rho=%.6g\n",d->api->leaf,d->n,d->exact_budget,lambda,rho);
++    std::fprintf(stderr,"HTRC decode KV: %s\n",int8?"INT8 (group 64, on demand)":"FP16");
++    htrc_decode_=d.release();return true;
++#else
++    (void)lambda;(void)rho;err="HTRC decode unavailable";return false;
++#endif
++}
++void Verifier::end_htrc_decode(){
++#ifdef STRATA_HTRC_PREFILL
++    if(!htrc_decode_)return;
++    const OnDevice on(device_);
++    if(cs_)(void)cudaStreamSynchronize(cs_);
++    for(auto* tab:{&exec_,&exec_nr_})for(auto& row:*tab)for(auto& ex:row)
++        if(ex){(void)cudaGraphExecDestroy(ex);ex=nullptr;}
++    delete static_cast<HtrcDecodeOwner*>(htrc_decode_);htrc_decode_=nullptr;
++#endif
++}
+ Verifier::~Verifier() {
++    end_htrc_decode();
+ #if defined(STRATA_GPU_METAL)
+     strata::metal_engine::window_destroy(metal_);
+     metal_ = nullptr;
+@@ -2946,6 +3074,27 @@
+                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                 stamp(l, 12, grp);
+                 if (qbr) join(0);   // the query, for attention
++#ifdef STRATA_HTRC_PREFILL
++                if(auto* d=static_cast<HtrcDecodeOwner*>(htrc_decode_)){
++                    if(T!=1||n!=1||tb!=0||qi<0||qi>=d->n){
++                        err="HTRC decode only supports committed one-token windows";return false;
++                    }
++                    cudaError_t e;
++                    if(st.kv_int8){
++                        HtrcPagesInt8V1 pages{st.k_q,st.v_q,st.k_scale,st.v_scale,st.page_table,
++                            (int)s.page_size,(int)st.n_pages,(int)st.n_slots};
++                        e=d->enqueue_int8(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,
++                                          attn_,d->status((int)qi),d->position((int)qi));
++                    }else{
++                        HtrcPagesV1 pages{st.k_pool,st.v_pool,st.page_table,
++                            (int)s.page_size,(int)st.n_pages,(int)st.n_slots};
++                        e=d->api->enqueue(d->layers[(size_t)qi],&pages,qcur_,sel_,step_,d->lambda,d->rho,
++                                          attn_,d->status((int)qi),d->position((int)qi));
++                    }
++                    if(e!=cudaSuccess){err=std::string("HTRC CUDA Graph enqueue: ")+cudaGetErrorString(e);return false;}
++                }else
++#endif
++                {
+                 const QsaAttnPools pools = qsa_attn_pools(st);
+                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
+                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+@@ -2957,6 +3106,7 @@
+                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
++                }
+                 }
+                 }
+                 stamp(l, 13, grp);
+@@ -4176,7 +4326,12 @@
+ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+     using namespace strata::kernels;
+     const ModelGeometry& g = *g_;
+-    const QsaShapes s = shapes_of(g);
++    QsaShapes s = shapes_of(g);
++#ifdef STRATA_HTRC_PREFILL
++    // Decode-only budget. Recompute width before ranked top-k; IDs handed to
++    // HTRC are sorted by position, so truncating the ID array would be wrong.
++    if(auto* d=static_cast<HtrcDecodeOwner*>(htrc_decode_))s.idx_top_k=d->exact_budget;
++#endif
+     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+     for (int t = 0; t < T; ++t) {
+@@ -4842,8 +4997,23 @@
+     }
+ #endif
+     trace_ev("SYNC", -1, -1, 0);
++#ifdef STRATA_HTRC_PREFILL
++    auto* hd=static_cast<HtrcDecodeOwner*>(htrc_decode_);
++    if(hd){
++        auto e=cudaMemcpyAsync(hd->host,hd->status(0),(size_t)hd->n*sizeof(int),cudaMemcpyDeviceToHost,cs_);
++        if(e!=cudaSuccess){err="HTRC decode could not obtain GPU status";return false;}
++    }
++#endif
+     const cudaError_t se = cudaStreamSynchronize(cs_);
+     trace_ev("SYNCED", -1, -1, (int64_t) se);
++#ifdef STRATA_HTRC_PREFILL
++    if(se==cudaSuccess&&hd){
++        for(int j=0;j<hd->n;++j)if(hd->host[j]!=0){
++            err="HTRC decode rejected KV/selection at QSA layer "+std::to_string(j)+" token "+std::to_string(pos0);
++            return false;
++        }
++    }
++#endif
+     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
+     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
+@@ -6982,3 +7152,4 @@
+ }
+ 
+ }  // namespace strata::core
++
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/attention_modules.hpp
+@@ -0,0 +1,109 @@
++#pragma once
++#include <cmath>
++#include <cstdlib>
++#include <string>
++
++// One registration list supplies both request validation and CUDA factories.
++// New implementations add one entry and implement the corresponding interface.
++#define HTRC_SELECTOR_MODULES(X) \
++    X(native, NativeSelector) \
++    X(tree, TreeSelector)
++#define HTRC_OPERATOR_MODULES(X) \
++    X(native, NativeOperator, false, false) \
++    X(tree_first, TreeFirstOperator, true, true) \
++    X(dense, DenseOperator, false, false) \
++    X(multipole_zero, ZeroAnchorOperator, true, true)
++
++namespace htrc_modules {
++struct OperatorSpec { const char* name; bool lambda; bool rho; };
++inline constexpr const char* selectors[]={
++#define HTRC_ENTRY(name, cls) #name,
++    HTRC_SELECTOR_MODULES(HTRC_ENTRY)
++#undef HTRC_ENTRY
++};
++inline constexpr OperatorSpec operators[]={
++#define HTRC_ENTRY(name, cls, lam, rho) {#name,lam,rho},
++    HTRC_OPERATOR_MODULES(HTRC_ENTRY)
++#undef HTRC_ENTRY
++};
++inline bool selector_exists(const std::string& n){
++    for(auto p:selectors)if(n==p)return true;
++    return false;
++}
++inline const OperatorSpec* operator_spec(const std::string& n){
++    for(const auto& p:operators)if(n==p.name)return &p;
++    return nullptr;
++}
++struct Plan {
++    std::string selector="native",op="native";
++    bool probe=false,replace=false,decode=false;
++    float lambda=0.f,rho=1.f;
++    bool experimental()const{return probe||replace;}
++    bool operator==(const Plan& p)const{
++        return selector==p.selector&&op==p.op&&probe==p.probe&&replace==p.replace&&decode==p.decode&&lambda==p.lambda&&rho==p.rho;
++    }
++};
++struct Request {
++    std::string preset="native",index,op,error;
++    float lambda=0.f,rho=1.f;
++    bool preset_set=false,index_set=false,op_set=false,lambda_set=false,rho_set=false;
++    bool experimental()const{return preset!="native";}
++    const char* name()const{return preset.c_str();}
++    static bool number(const std::string& s,float& out){
++        if(s.empty())return false;
++        char* end=nullptr;float f=std::strtof(s.c_str(),&end);
++        if(end==s.c_str()||*end||!std::isfinite(f))return false;
++        out=f;return true;
++    }
++    bool consume(const std::string& key,const std::string& value){
++        auto set=[&](bool& used,std::string& dst){if(used||value.empty())error="invalid or duplicate "+key;else dst=value;used=true;};
++        if(key=="attention"){set(preset_set,preset);return true;}
++        if(key=="attn_index"){set(index_set,index);return true;}
++        if(key=="attn_op"){set(op_set,op);return true;}
++        if(key=="htrc_lambda"){
++            if(lambda_set||!number(value,lambda)||lambda<=0.f||lambda>1.f)error="htrc_lambda must be finite in (0,1]";
++            lambda_set=true;return true;
++        }
++        if(key=="htrc_rho"){
++            if(rho_set||!number(value,rho)||rho<0.f)error="htrc_rho must be finite and nonnegative";
++            rho_set=true;return true;
++        }
++        if(key.rfind("attn_",0)==0||key.rfind("htrc_",0)==0){error="unknown attention option "+key;return true;}
++        return false;
++    }
++    bool resolve(Plan& out,std::string& why)const{
++        auto reject=[&](const std::string& s){why=s;return false;};
++        if(!error.empty())return reject(error);
++        Plan p;
++        if(preset!="custom"&&(index_set||op_set))return reject("attn_index/attn_op require attention=custom");
++        if(preset=="native"){}
++        else if(preset=="htrc_decode"||preset=="htrc_decode_exact"){p.op="tree_first";p.decode=true;}
++        else if(preset=="check"){p.selector="tree";p.op="tree_first";p.probe=true;}
++        else if(preset=="htrc_index"){p.selector="tree";p.probe=true;}
++        else if(preset=="htrc"||preset=="htrc_tree"){p.selector="tree";p.op="tree_first";p.probe=true;p.replace=true;}
++        else if(preset=="dense"){p.op="dense";p.probe=true;p.replace=true;}
++        else if(preset=="multipole_zero"){p.op="multipole_zero";p.probe=true;p.replace=true;}
++        else if(preset=="custom"){
++            if(!index_set||!op_set)return reject("custom requires attn_index and attn_op");
++            p.selector=index;p.op=op;p.probe=true;p.replace=p.op!="native";
++        }else return reject("unknown/unavailable attention preset: "+preset);
++        const auto* spec=operator_spec(p.op);
++        if(!selector_exists(p.selector)||!spec)return reject("unknown/unavailable attention module");
++        if(preset=="custom"&&p.selector=="native"&&p.op=="native")return reject("use attention=native for the unmodified path");
++        const bool need_lambda=(p.replace||preset=="htrc_decode")&&spec->lambda;
++        if(need_lambda!=lambda_set)return reject(need_lambda?"operator requires htrc_lambda":"operator does not accept htrc_lambda");
++        if(rho_set&&!spec->rho)return reject("operator does not accept htrc_rho");
++        p.lambda=p.op=="dense"?1.f:lambda;p.rho=rho;
++        out=p;why.clear();return true;
++    }
++    bool validate(std::string& why)const{Plan p;return resolve(p,why);}
++};
++inline thread_local const Request* active=nullptr;
++class Scope {
++    const Request* previous_;
++public:
++    explicit Scope(const Request& r):previous_(active){active=&r;}
++    ~Scope(){active=previous_;}
++    Scope(const Scope&)=delete;Scope& operator=(const Scope&)=delete;
++};
++} // namespace htrc_modules
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/attention_modules_test.cpp
+@@ -0,0 +1,28 @@
++#include "attention_modules.hpp"
++#include <cassert>
++#include <iostream>
++#include <thread>
++using namespace htrc_modules;
++int main(){
++    auto make=[](const char* mode){Request r;assert(r.consume("attention",mode));return r;};
++    Plan p;std::string e;
++    Request n;assert(n.resolve(p,e)&&!p.experimental());
++    auto check=make("check");assert(check.resolve(p,e)&&p.probe&&!p.replace&&p.selector=="tree"&&p.lambda==0);
++    auto index=make("htrc_index");assert(index.resolve(p,e)&&p.op=="native"&&!p.replace);
++    auto tree=make("htrc");assert(!tree.resolve(p,e));tree.consume("htrc_lambda","0.1");assert(tree.resolve(p,e)&&p.replace&&p.op=="tree_first");
++    auto alias=make("htrc_tree");alias.consume("htrc_lambda","0.1");Plan a;assert(alias.resolve(a,e)&&a==p);
++    auto dense=make("dense");assert(dense.resolve(p,e)&&p.replace&&p.selector=="native"&&p.lambda==1);
++    auto zero=make("multipole_zero");zero.consume("htrc_lambda","0.1");assert(zero.resolve(p,e)&&p.op=="multipole_zero");
++    auto custom=make("custom");custom.consume("attn_index","native");custom.consume("attn_op","tree_first");custom.consume("htrc_lambda","0.2");assert(custom.resolve(p,e)&&p.selector=="native"&&p.op=="tree_first"&&p.replace);
++    auto custom_index=make("custom");custom_index.consume("attn_index","tree");custom_index.consume("attn_op","native");assert(custom_index.resolve(p,e)&&!p.replace);
++    for(auto mode:{"htrc_curvature","htrc_dipole","htrc_full","htrc_flat","unknown"})assert(!make(mode).resolve(p,e));
++    for(auto bad:{"nan","inf","0","-1","1.1","0.2x"}){auto r=make("htrc");r.consume("htrc_lambda",bad);assert(!r.resolve(p,e));}
++    {auto r=make("dense");r.consume("htrc_lambda","0.1");assert(!r.resolve(p,e));}
++    {auto r=make("native");r.consume("attn_index","tree");assert(!r.resolve(p,e));}
++    {auto r=make("custom");r.consume("attn_index","tree");r.consume("attn_op","dipole");assert(!r.resolve(p,e));}
++    {auto r=make("check");r.consume("htrc_rank","8");assert(!r.resolve(p,e));}
++    {auto r=make("check");r.consume("attention","native");assert(!r.resolve(p,e));}
++    {auto r=make("check");r.consume("htrc_rho","1");r.consume("htrc_rho","2");assert(!r.resolve(p,e));}
++    assert(active==nullptr);{Scope s(tree);assert(active==&tree);{Scope t(n);assert(active==&n);}assert(active==&tree);std::thread t([]{assert(active==nullptr);});t.join();}assert(active==nullptr);
++    std::cout<<"PASS module registry, presets, custom combinations, fail-closed options and request isolation\n";
++}
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/attention_switch.hpp
+@@ -0,0 +1,67 @@
++#pragma once
++// Per-request control only. This is not a CUDA Graph mode selector.
++#include <cmath>
++#include <cstdlib>
++#include <string>
++
++namespace htrc_control {
++enum class Mode { native, check, htrc };
++
++struct Request {
++    Mode mode=Mode::native;
++    float lambda=0.f,rho=1.f;
++    bool mode_set=false,lambda_set=false,rho_set=false;
++    std::string error;
++
++    bool experimental() const { return mode!=Mode::native; }
++    const char* name() const {
++        return mode==Mode::native?"native":mode==Mode::check?"check":"htrc";
++    }
++    static bool number(const std::string& text,float& out) {
++        if(text.empty())return false;
++        char* end=nullptr;
++        float f=std::strtof(text.c_str(),&end);
++        if(end==text.c_str()||*end||!std::isfinite(f))return false;
++        out=f;return true;
++    }
++    bool consume(const std::string& key,const std::string& value) {
++        if(key=="attention"){
++            if(mode_set)error="duplicate attention";
++            else if(value=="native")mode=Mode::native;
++            else if(value=="check")mode=Mode::check;
++            else if(value=="htrc")mode=Mode::htrc;
++            else error="attention must be native, check or htrc";
++            mode_set=true;return true;
++        }
++        if(key=="htrc_lambda"){
++            if(lambda_set||!number(value,lambda)||lambda<=0.f||lambda>1.f)
++                error="htrc_lambda must be a single finite number in (0,1]";
++            lambda_set=true;return true;
++        }
++        if(key=="htrc_rho"){
++            if(rho_set||!number(value,rho)||rho<0.f)
++                error="htrc_rho must be a single finite nonnegative number";
++            rho_set=true;return true;
++        }
++        return false;
++    }
++    bool validate(std::string& why) const {
++        if(!error.empty()){why=error;return false;}
++        if(mode==Mode::htrc&&!lambda_set){why="htrc requires htrc_lambda";return false;}
++        if(mode!=Mode::htrc&&lambda_set){why="htrc_lambda requires attention=htrc";return false;}
++        if(mode==Mode::native&&rho_set){why="htrc_rho requires check or htrc";return false;}
++        return true;
++    }
++};
++// One direct synchronous prefill call per research request. Scope lives on
++// the calling thread, restores on all exits, and does not mutate environment.
++inline thread_local const Request* active=nullptr;
++class Scope {
++    const Request* previous_;
++public:
++    explicit Scope(const Request& r):previous_(active){active=&r;}
++    ~Scope(){active=previous_;}
++    Scope(const Scope&)=delete;
++    Scope& operator=(const Scope&)=delete;
++};
++} // namespace htrc_control
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/attention_switch_test.cpp
+@@ -0,0 +1,39 @@
++#include "attention_switch.hpp"
++#include <cassert>
++#include <iostream>
++#include <thread>
++using namespace htrc_control;
++
++int main(){
++    std::string err;
++    Request a,b,c;
++    assert(a.validate(err)&&!a.experimental());
++    assert(b.consume("attention","check")&&b.validate(err)&&b.experimental());
++    assert(c.consume("attention","htrc")&&!c.validate(err));
++    assert(c.consume("htrc_lambda","0.1")&&c.validate(err));
++    assert(c.consume("htrc_rho","2")&&c.validate(err));
++    assert(!c.consume("temperature","0.8"));
++    assert(active==nullptr);
++    {
++        Scope s(a);assert(active==&a);
++        {Scope s2(c);assert(active==&c);}
++        assert(active==&a);
++        std::thread other([]{assert(active==nullptr);});other.join();
++    }
++    assert(active==nullptr);
++    {
++        Scope s(b);assert(active==&b);
++    }
++    assert(active==nullptr);
++    for(const char* bad:{"","nan","inf","0","-1","1.1","0.1x"}){
++        Request r;r.consume("attention","htrc");r.consume("htrc_lambda",bad);
++        assert(!r.validate(err));
++    }
++    {Request r;r.consume("attention","bad");assert(!r.validate(err));}
++    {Request r;r.consume("attention","check");r.consume("attention","native");assert(!r.validate(err));}
++    {Request r;r.consume("htrc_lambda","0.1");assert(!r.validate(err));}
++    {Request r;r.consume("attention","htrc");r.consume("htrc_lambda","0.1");r.consume("htrc_lambda","0.2");assert(!r.validate(err));}
++    {Request r;r.consume("attention","check");r.consume("htrc_rho","-1");assert(!r.validate(err));}
++    {Request r;r.consume("htrc_rho","0");assert(!r.validate(err));}
++    std::cout<<"PASS request parsing, scoped mode restoration and thread isolation\n";
++}
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/far_attention.cu
+@@ -0,0 +1,416 @@
++#include "far_attention.cuh"
++#include <algorithm>
++#include <cmath>
++#include <climits>
++#include <math_constants.h>
++
++namespace htrc_attn {
++namespace {
++constexpr unsigned FULL=0xffffffffu;
++__device__ float reduce(float x,float* tmp) {
++    for(int d=16;d;d>>=1)x+=__shfl_down_sync(FULL,x,d);
++    if(threadIdx.x%32==0)tmp[threadIdx.x/32]=x;
++    __syncthreads();
++    if(threadIdx.x==0){float s=0;for(int i=0;i<8;++i)s+=tmp[i];tmp[8]=s;}
++    __syncthreads();float out=tmp[8];__syncthreads();return out;
++}
++__device__ void fail(int* status){atomicExch(status,1);}
++__device__ bool has(const int32_t* ids,int n,int t){
++    int lo=0,hi=n;
++    while(lo<hi){int m=lo+(hi-lo)/2;if(ids[m]<t)lo=m+1;else hi=m;}
++    return lo<n&&ids[lo]==t;
++}
++__device__ bool overlaps(const int32_t* ids,int n,int first,int end){
++    int lo=0,hi=n;
++    while(lo<hi){int m=lo+(hi-lo)/2;if(ids[m]<first)lo=m+1;else hi=m;}
++    return lo<n&&ids[lo]<end;
++}
++__device__ size_t leaf_offset(const Pages& p,bool paged,int leaf,int t,int h,int d){
++    if(!paged)return ((size_t)leaf*L+t)*H*D+h*D+d;
++    const int token=leaf*L+t,page=p.table[token/p.page_size];
++    if(page<0||page>=p.physical_pages)return ~(size_t)0;
++    return (((size_t)page*H+h)*p.page_size+token%p.page_size)*D+d;
++}
++// One CTA per (leaf, KV head), one thread per feature. Stable tilted moments.
++__global__ void leaves(const __half* k,const __half* v,int first,int count,
++                       const float* a,float* g,float* u,float* z,float* r,int* status,
++                       Pages pages={},const int32_t* step=nullptr,const int* live=nullptr){
++    int local=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
++    if(live){
++        if(__syncthreads_or(d==0 && atomicAdd(status,0)!=0))return;
++        if(local<*live/L||local>=step[1]/L)return;
++    }
++    int node=(first+local)*H+h;
++    __shared__ float tmp[9],logits[L],weights[L];
++    float kk[L];
++    for(int t=0;t<L;++t){
++        const size_t ix=leaf_offset(pages,live!=nullptr,local,t,h,d);
++        if(ix==~(size_t)0){if(d==0)fail(status);return;}
++        kk[t]=__half2float(k[ix]);
++        float p=reduce(kk[t]*a[h*D+d],tmp);
++        if(d==0)logits[t]=p;
++    }
++    __syncthreads();
++    if(d==0){
++        float m=-CUDART_INF_F;for(int t=0;t<L;++t)m=fmaxf(m,logits[t]);
++        float den=0;for(int t=0;t<L;++t){weights[t]=expf(logits[t]-m);den+=weights[t];}
++        z[node]=m+logf(den);
++        for(int t=0;t<L;++t)weights[t]/=den;
++        if(!isfinite(z[node]))fail(status);
++    }
++    __syncthreads();
++    float mean=0,val=0;
++    for(int t=0;t<L;++t){
++        const size_t ix=leaf_offset(pages,live!=nullptr,local,t,h,d);
++        mean+=weights[t]*kk[t];val+=weights[t]*__half2float(v[ix]);
++    }
++    g[(size_t)node*D+d]=mean;u[(size_t)node*D+d]=val;
++    if(!isfinite(mean)||!isfinite(val))fail(status);
++    float radius=0;
++    for(int t=0;t<L;++t){
++        float e=kk[t]-mean;float dist=reduce(e*e,tmp);
++        if(d==0)radius=fmaxf(radius,sqrtf(dist));
++    }
++    if(d==0)r[node]=radius;
++}
++// Exact same-anchor log-mass and mean merge; radius is a heuristic here.
++__global__ void parents(int first,int prev_off,int off,float* g,float* u,float* z,float* r,int* status,
++                        int size=0,const int32_t* step=nullptr,const int* live=nullptr){
++    int p=first+blockIdx.x,h=blockIdx.y,d=threadIdx.x;
++    if(live){
++        if(__syncthreads_or(d==0 && atomicAdd(status,0)!=0))return;
++        if(p<*live/size||p>=step[1]/size)return;
++    }
++    int node=(off+p)*H+h;
++    __shared__ float weights[F],tmp[9];
++    if(d==0){
++        float m=-CUDART_INF_F;
++        for(int c=0;c<F;++c)m=fmaxf(m,z[(prev_off+p*F+c)*H+h]);
++        float den=0;
++        for(int c=0;c<F;++c){weights[c]=expf(z[(prev_off+p*F+c)*H+h]-m);den+=weights[c];}
++        z[node]=m+logf(den);
++        for(int c=0;c<F;++c)weights[c]/=den;
++        if(!isfinite(z[node]))fail(status);
++    }
++    __syncthreads();
++    float mg=0,mu=0;
++    for(int c=0;c<F;++c){
++        size_t i=(size_t)((prev_off+p*F+c)*H+h)*D+d;
++        mg+=weights[c]*g[i];mu+=weights[c]*u[i];
++    }
++    g[(size_t)node*D+d]=mg;u[(size_t)node*D+d]=mu;
++    if(!isfinite(mg)||!isfinite(mu))fail(status);
++    float rad=0;
++    for(int c=0;c<F;++c){
++        int child=(prev_off+p*F+c)*H+h;
++        float delta=g[(size_t)child*D+d]-mg;
++        float dist=reduce(delta*delta,tmp);
++        if(d==0)rad=fmaxf(rad,r[child]+sqrtf(dist));
++    }
++    if(d==0)r[node]=rad;
++}
++struct Geometry {int levels;int offsets[MAX_LEVELS];int sizes[MAX_LEVELS];};
++__global__ void validate(const float* q,const int32_t* ids,int ns,int tokens,int* status){
++    for(int i=threadIdx.x;i<Q*D;i+=blockDim.x)if(!isfinite(q[i]))fail(status);
++    for(int i=threadIdx.x;i<ns;i+=blockDim.x)
++        if(ids[i]<0||ids[i]>=tokens||(i&&ids[i]<=ids[i-1]))fail(status);
++}
++__global__ void graph_validate(const float* q,const int32_t* ids,const int32_t* step,
++                               int capacity,int closed,int* status,const int* live){
++    int tokens=step[1],ns=step[3];
++    int previous=live?*live:0;
++    if(tokens<1||tokens>capacity||ns<1||ns>tokens||ns>2051||
++       (live?(previous<0||(previous!=0&&tokens!=previous+1)):tokens/L>closed)){
++        if(threadIdx.x==0)fail(status);return;
++    }
++    for(int i=threadIdx.x;i<Q*D;i+=blockDim.x)if(!isfinite(q[i]))fail(status);
++    for(int i=threadIdx.x;i<ns;i+=blockDim.x)
++        if(ids[i]<0||ids[i]>=tokens||(i&&ids[i]<=ids[i-1]))fail(status);
++}
++// Traversal per Q head: depth-first stack bounded by 4 siblings per level.
++// Roots are the base-four decomposition of the completed prefix.
++__global__ void plan_tree(Geometry geo,const float* q,const int32_t* ids,int ns,int tokens,
++                          float lam,float rho,bool force,const float* a,const float* g,
++                          const float* u,const float* z,const float* r,unsigned* masks,
++                          float* mass,float* value,int* status,const int32_t* step=nullptr){
++    if(step){if(__syncthreads_or(threadIdx.x==0 && atomicAdd(status,0)!=0))return;tokens=step[1];ns=step[3];}
++    int j=blockIdx.x,h=j/G,d=threadIdx.x;
++    __shared__ int sl[MAX_LEVELS*F+F],si[MAX_LEVELS*F+F],sp,level,index,accept;
++    __shared__ float tmp[9],dn,oldw,neww,merged;
++    float delta=q[j*D+d]/16.f-a[h*D+d];
++    float norm=reduce(delta*delta,tmp);
++    if(d==0){dn=sqrtf(norm);sp=0;}
++    __syncthreads();
++    float acc=0,logmass=-CUDART_INF_F;
++    for(int rootlevel=geo.levels-1;rootlevel>=0;--rootlevel){
++        int size=geo.sizes[rootlevel],full=tokens/size;
++        int begin=rootlevel==geo.levels-1?0:(tokens/(size*F))*F;
++        for(int root=begin;root<full;++root){
++            if(d==0){sl[0]=rootlevel;si[0]=root;sp=1;}
++            __syncthreads();
++            // Only lane 0 reads the mutable stack pointer. The collective vote
++            // gives every thread the same loop decision before lane 0 can pop.
++            while(__syncthreads_or(d==0 && sp!=0)){
++                if(d==0){
++                    --sp;level=sl[sp];index=si[sp];
++                    int start=index*geo.sizes[level],end=start+geo.sizes[level];
++                    int node=(geo.offsets[level]+index)*H+h;
++                    bool hit=overlaps(ids,ns,start,end);
++                    accept=lam>0&&!force&&!hit&&dn*r[node]<=rho;
++                    if(!accept){
++                        if(level==0){
++                            if(lam>0||hit)atomicOr(masks+index,1u<<j);
++                        }else if(lam>0||hit){
++                            if(sp+F>MAX_LEVELS*F+F)fail(status);
++                            else for(int c=F-1;c>=0;--c){sl[sp]=level-1;si[sp++]=index*F+c;}
++                        }
++                    }
++                }
++                __syncthreads();
++                if(accept){
++                    int node=(geo.offsets[level]+index)*H+h;
++                    float dot=reduce(delta*g[(size_t)node*D+d],tmp);
++                    float logz=z[node]+dot+logf(lam);
++                    if(d==0){
++                        float m=fmaxf(logmass,logz);
++                        float x=expf(logmass-m),y=expf(logz-m),den=x+y;
++                        merged=m+logf(den);oldw=x/den;neww=y/den;
++                        if(!isfinite(merged))fail(status);
++                    }
++                    __syncthreads();
++                    acc=oldw*acc+neww*u[(size_t)node*D+d];logmass=merged;
++                }
++                __syncthreads();
++            }
++        }
++    }
++    if(d==0&&tokens%L&&(lam>0||overlaps(ids,ns,tokens/L*L,tokens)))
++        atomicOr(masks+tokens/L,1u<<j);
++    if(d==0)mass[j]=logmass;
++    value[j*D+d]=acc;
++}
++// One block per (leaf, KV head). Load each required raw K/V feature ONCE,
++// share across all eight query heads. Each head retains its own normalization.
++// A page must exist only if at least one head actually needs the token.
++__global__ void exact_leaf(Pages p,int first,int tokens,const unsigned* masks,
++                           const float* q,const int32_t* ids,int ns,float lam,
++                           float* pm,float* pv,int* status,const int32_t* step=nullptr){
++    int leaf=first+blockIdx.x,h=blockIdx.y,d=threadIdx.x;
++    if(step){
++        if(__syncthreads_or(threadIdx.x==0 && atomicAdd(status,0)!=0))return;
++        tokens=step[1];ns=step[3];
++        if(leaf>=(tokens+L-1)/L)return;
++    }
++    unsigned bits=(masks[leaf]>>(h*G))&255u;
++    __shared__ float tmp[9],wm[G],wv[G],lm[G],shared_k[D],shared_v[D];
++    float accum[G]={};
++    if(d<G)lm[d]=-CUDART_INF_F;
++    __syncthreads();
++    int end=min(tokens,(leaf+1)*L);
++    for(int t=leaf*L;t<end&&bits;++t){
++        bool selected=has(ids,ns,t);
++        if(lam==0&&!selected)continue;
++        int lp=t/p.page_size;
++        int phys=lp<p.logical_pages?p.table[lp]:-1;
++        if(phys<0||phys>=p.physical_pages){if(d==0)fail(status);continue;}
++        size_t i=(((size_t)phys*H+h)*p.page_size+t%p.page_size)*D+d;
++        shared_k[d]=__half2float(p.k[i]);shared_v[d]=__half2float(p.v[i]);
++        __syncthreads();
++        if(!isfinite(shared_k[d])||!isfinite(shared_v[d]))fail(status);
++        for(int j=0;j<G;++j){
++            if(!(bits&(1u<<j)))continue;
++            float dot=reduce(q[(h*G+j)*D+d]*shared_k[d]/16.f,tmp);
++            float x=dot+(selected?0.f:logf(lam));
++            if(d==0){
++                float m=fmaxf(lm[j],x);
++                float a=expf(lm[j]-m),b=expf(x-m),den=a+b;
++                wm[j]=a/den;wv[j]=b/den;lm[j]=m+logf(den);
++                if(!isfinite(lm[j]))fail(status);
++            }
++            __syncthreads();
++            accum[j]=wm[j]*accum[j]+wv[j]*shared_v[d];
++            __syncthreads();
++        }
++    }
++    for(int j=0;j<G;++j){
++        int ix=blockIdx.x*Q+h*G+j;
++        if(d==0)pm[ix]=lm[j];
++        pv[(size_t)ix*D+d]=accum[j];
++    }
++}
++// Merge leaf tiles into persistent per-query accumulators.
++__global__ void merge_exact(int count,const float* pm,const float* pv,float* mass,float* value,int* status,
++                            const int32_t* step=nullptr){
++    if(step){if(__syncthreads_or(threadIdx.x==0 && atomicAdd(status,0)!=0))return;count=(step[1]+L-1)/L;}
++    int j=blockIdx.x,d=threadIdx.x;
++    __shared__ float wa,wb,newmass;
++    float acc=value[j*D+d],m=mass[j];
++    // All threads must load the previous mass before lane 0 may overwrite it,
++    // including the case where every tile is empty and the loop has no barriers.
++    __syncthreads();
++    for(int i=0;i<count;++i){
++        int row=i*Q+j;float z=pm[row];
++        if(z==-CUDART_INF_F)continue;
++        if(d==0){
++            float x=fmaxf(m,z),a=expf(m-x),b=expf(z-x),den=a+b;
++            wa=a/den;wb=b/den;newmass=x+logf(den);
++            if(!isfinite(newmass))fail(status);
++        }
++        __syncthreads();
++        acc=wa*acc+wb*pv[(size_t)row*D+d];m=newmass;
++        __syncthreads();
++    }
++    if(d==0)mass[j]=m;
++    value[j*D+d]=acc;
++}
++__global__ void validate_output(const float* mass,const float* value,int* status){
++    int j=blockIdx.x,d=threadIdx.x;
++    if(!isfinite(mass[j])||!isfinite(value[j*D+d]))fail(status);
++}
++__global__ void validate_graph_output(const float* mass,const float* value,int* status){
++    if(atomicAdd(status,0)!=0)return;
++    int j=blockIdx.x,d=threadIdx.x;
++    if(!isfinite(mass[j])||!isfinite(value[j*D+d]))fail(status);
++}
++__global__ void graph_anchor(const float* q,float* a,const int* live,const int* status){
++    if(*status||*live)return;
++    int h=blockIdx.x,d=threadIdx.x;a[h*D+d]=q[h*G*D+d]/16.f;
++}
++__global__ void graph_advance(int* live,const int32_t* step,const int* status){
++    if(*status==0)*live=step[1];
++}
++__global__ void publish_graph_output(const float* value,float* out,const int* status){
++    if(*status==0){int i=blockIdx.x*D+threadIdx.x;out[i]=value[i];}
++}
++} // namespace
++
++Forest::~Forest(){release();}
++void Forest::release(){
++    if(a_)cudaFree(a_);if(g_)cudaFree(g_);if(u_)cudaFree(u_);
++    if(z_)cudaFree(z_);if(r_)cudaFree(r_);if(mass_)cudaFree(mass_);
++    if(value_)cudaFree(value_);if(pm_)cudaFree(pm_);if(pv_)cudaFree(pv_);
++    if(masks_)cudaFree(masks_);if(status_)cudaFree(status_);
++    a_=g_=u_=z_=r_=mass_=value_=pm_=pv_=nullptr;masks_=nullptr;status_=nullptr;
++    ready_=planned_=false;capacity_=batch_=levels_=total_=closed_=0;bytes_=0;
++}
++cudaError_t Forest::outside_graph() const{
++    cudaStreamCaptureStatus s;auto e=cudaStreamIsCapturing(stream_,&s);
++    return e!=cudaSuccess?e:s!=cudaStreamCaptureStatusNone?cudaErrorStreamCaptureUnsupported:cudaSuccess;
++}
++cudaError_t Forest::clear_status(){return cudaMemsetAsync(status_,0,sizeof(int),stream_);}
++cudaError_t Forest::checked(){
++    int bad=0;auto e=cudaMemcpyAsync(&bad,status_,sizeof(int),cudaMemcpyDeviceToHost,stream_);
++    if(e!=cudaSuccess)return e;e=cudaStreamSynchronize(stream_);
++    return e!=cudaSuccess?e:bad?cudaErrorInvalidValue:cudaSuccess;
++}
++cudaError_t Forest::init(int capacity,int batch,size_t max_bytes,const float* anchors,cudaStream_t stream){
++    if(ready_||capacity<1||capacity>1048576||batch<1||batch>(capacity+L-1)/L||!anchors)return cudaErrorInvalidValue;
++    stream_=stream;auto e=outside_graph();if(e!=cudaSuccess)return e;
++    capacity_=capacity;batch_=batch;int size=L;
++    for(int n=capacity/L;n;n/=F){
++        offsets_[levels_]=total_;sizes_[levels_++]=size;total_+=n;size*=F;
++    }
++    size_t nodes=(size_t)total_*H,rows=(size_t)batch*Q;
++    bytes_=(H*D+nodes*(2*D+2)+Q*(D+1)+rows*(D+1))*sizeof(float)
++          +((capacity+L-1)/L)*sizeof(unsigned)+sizeof(int);
++    if(bytes_>max_bytes){release();return cudaErrorMemoryAllocation;}
++#define ALLOC(ptr,n) do{if((n)>0&&(e=cudaMalloc(&(ptr),(size_t)(n)*sizeof(*(ptr))))!=cudaSuccess){release();return e;}}while(0)
++    ALLOC(a_,H*D);ALLOC(g_,nodes*D);ALLOC(u_,nodes*D);ALLOC(z_,nodes);ALLOC(r_,nodes);
++    ALLOC(mass_,Q);ALLOC(value_,Q*D);ALLOC(pm_,rows);ALLOC(pv_,rows*D);
++    ALLOC(masks_,(capacity+L-1)/L);ALLOC(status_,1);
++#undef ALLOC
++    e=cudaMemcpyAsync(a_,anchors,H*D*sizeof(float),cudaMemcpyDeviceToDevice,stream_);
++    if(e==cudaSuccess)e=cudaStreamSynchronize(stream_);
++    if(e!=cudaSuccess){release();return e;}ready_=true;return cudaSuccess;
++}
++cudaError_t Forest::append(const __half* k,const __half* v,int first,int count){
++    if(!ready_||planned_||first!=closed_||count<0||count>capacity_/L-closed_||(count&&(!k||!v)))return cudaErrorInvalidValue;
++    if(!count)return cudaSuccess;auto e=outside_graph();if(e!=cudaSuccess)return e;
++    if((e=clear_status())!=cudaSuccess)return e;
++    leaves<<<dim3(count,H),D,0,stream_>>>(k,v,first,count,a_,g_,u_,z_,r_,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    int next=closed_+count,div=F;
++    for(int l=1;l<levels_;++l){
++        int lo=closed_/div,hi=next/div;
++        if(lo<hi){
++            parents<<<dim3(hi-lo,H),D,0,stream_>>>(lo,offsets_[l-1],offsets_[l],g_,u_,z_,r_,status_);
++            if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++        }div*=F;
++    }
++    e=checked();if(e==cudaSuccess)closed_=next;return e;
++}
++cudaError_t Forest::truncate(int n){
++    if(!ready_||planned_||n<0||n>capacity_||n/L>closed_)return cudaErrorInvalidValue;
++    closed_=n/L;return cudaSuccess;
++}
++cudaError_t Forest::plan(const float* q,const int32_t* ids,int ns,int tokens,float lam,float rho,bool force){
++    if(!ready_||planned_||!q||!ids||ns<1||ns>tokens||tokens<1||tokens>capacity_||
++       tokens/L>closed_||!std::isfinite(lam)||lam<0||!std::isfinite(rho)||rho<0)return cudaErrorInvalidValue;
++    auto e=outside_graph();if(e!=cudaSuccess)return e;
++    if((e=clear_status())!=cudaSuccess)return e;
++    validate<<<1,D,0,stream_>>>(q,ids,ns,tokens,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    if((e=checked())!=cudaSuccess)return e;
++    if((e=cudaMemsetAsync(masks_,0,((tokens+L-1)/L)*sizeof(unsigned),stream_))!=cudaSuccess)return e;
++    Geometry geo{};geo.levels=levels_;
++    for(int i=0;i<levels_;++i){geo.offsets[i]=offsets_[i];geo.sizes[i]=sizes_[i];}
++    plan_tree<<<Q,D,0,stream_>>>(geo,q,ids,ns,tokens,lam,rho,force,a_,g_,u_,z_,r_,masks_,mass_,value_,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    if((e=checked())!=cudaSuccess)return e;
++    tokens_=tokens;ns_=ns;lam_=lam;query_=q;ids_=ids;cursor_=0;planned_=true;return cudaSuccess;
++}
++cudaError_t Forest::exact(const Pages& p,int first,int count){
++    if(!planned_||first!=cursor_||count<1||count>batch_||count>planned_leaves()-cursor_||
++       !p.k||!p.v||!p.table||p.page_size<1||p.logical_pages<(tokens_+p.page_size-1)/p.page_size||p.physical_pages<1)
++        return cudaErrorInvalidValue;
++    auto e=outside_graph();if(e!=cudaSuccess)return e;
++    exact_leaf<<<dim3(count,H),D,0,stream_>>>(p,first,tokens_,masks_,query_,ids_,ns_,lam_,pm_,pv_,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    merge_exact<<<Q,D,0,stream_>>>(count,pm_,pv_,mass_,value_,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    e=checked();if(e==cudaSuccess)cursor_+=count;return e;
++}
++cudaError_t Forest::finish(float* output){
++    if(!planned_||cursor_!=planned_leaves()||!output)return cudaErrorInvalidValue;
++    auto e=outside_graph();if(e!=cudaSuccess)return e;
++    validate_output<<<Q,D,0,stream_>>>(mass_,value_,status_);
++    if((e=cudaPeekAtLastError())!=cudaSuccess)return e;
++    if((e=checked())!=cudaSuccess)return e;
++    e=cudaMemcpyAsync(output,value_,Q*D*sizeof(float),cudaMemcpyDeviceToDevice,stream_);
++    if(e==cudaSuccess)e=cudaStreamSynchronize(stream_);
++    if(e==cudaSuccess)planned_=false;return e;
++}
++cudaError_t Forest::enqueue_graph(const Pages& p,const float* q,const int32_t* ids,
++                                       const int32_t* step,float lambda,float rho,bool force,
++                                       float* out,int* status,int* live){
++    if(!ready_||planned_||(live&&closed_!=0)||batch_!=(capacity_+L-1)/L||!q||!ids||!step||!out||!status||
++       !p.k||!p.v||!p.table||p.page_size!=4||p.logical_pages<(capacity_+3)/4||p.physical_pages<1||
++       !std::isfinite(lambda)||lambda<0||lambda>1||!std::isfinite(rho)||rho<0)
++        return cudaErrorInvalidValue;
++    auto e=cudaMemsetAsync(status,0,sizeof(int),stream_);if(e!=cudaSuccess)return e;
++    e=cudaMemsetAsync(masks_,0,(size_t)batch_*sizeof(unsigned),stream_);if(e!=cudaSuccess)return e;
++    Geometry geo{};geo.levels=levels_;
++    for(int i=0;i<levels_;++i){geo.offsets[i]=offsets_[i];geo.sizes[i]=sizes_[i];}
++    graph_validate<<<1,D,0,stream_>>>(q,ids,step,capacity_,closed_,status,live);
++    if(live){
++        graph_anchor<<<H,D,0,stream_>>>(q,a_,live,status);
++        if(capacity_>=L)
++            leaves<<<dim3(capacity_/L,H),D,0,stream_>>>(p.k,p.v,0,0,a_,g_,u_,z_,r_,status,p,step,live);
++        for(int i=1;i<levels_;++i)
++            parents<<<dim3(capacity_/sizes_[i],H),D,0,stream_>>>(0,offsets_[i-1],offsets_[i],
++                        g_,u_,z_,r_,status,sizes_[i],step,live);
++    }
++    plan_tree<<<Q,D,0,stream_>>>(geo,q,ids,0,0,lambda,rho,force,a_,g_,u_,z_,r_,masks_,mass_,value_,status,step);
++    exact_leaf<<<dim3(batch_,H),D,0,stream_>>>(p,0,0,masks_,q,ids,0,lambda,pm_,pv_,status,step);
++    merge_exact<<<Q,D,0,stream_>>>(0,pm_,pv_,mass_,value_,status,step);
++    validate_graph_output<<<Q,D,0,stream_>>>(mass_,value_,status);
++    publish_graph_output<<<Q,D,0,stream_>>>(value_,out,status);
++    if(live)graph_advance<<<1,1,0,stream_>>>(live,step,status);
++    return cudaPeekAtLastError();
++}
++cudaError_t Forest::cancel(){
++    if(!ready_)return cudaErrorInvalidValue;
++    auto e=outside_graph();if(e!=cudaSuccess)return e;
++    e=cudaStreamSynchronize(stream_);if(e==cudaSuccess)planned_=false;return e;
++}
++} // namespace htrc_attn
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/far_attention.cuh
+@@ -0,0 +1,86 @@
++// First-order tilted HTRC attention, CUDA research API (Qwen4 16Q/2KV/D256).
++// All pointers are device pointers; caller owns their lifetime and native page
++// residency. No CUDA graph capture, no runtime replacement, no implicit KV copy.
++#pragma once
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cstddef>
++#include <cstdint>
++
++namespace htrc_attn {
++constexpr int D=256,H=2,Q=16,G=8,L=64,F=4,MAX_LEVELS=16;
++
++struct Pages {
++    // Strata FP16 layout [physical page][KV head][page cell][D].
++    const __half* k=nullptr;
++    const __half* v=nullptr;
++    const int32_t* table=nullptr;  // logical page -> physical page, -1 not resident
++    int page_size=4,logical_pages=0,physical_pages=0;
++};
++
++// Persistent summaries do not own the raw K/V cache. Each append supplies only
++// newly closed complete leaves (including the previously incomplete leaf if it
++// now closes). Source is token-major [leaf_count*64,2,256] cache-precision FP16.
++// Call truncate before replacing a speculative suffix. Never change anchors
++// during a trajectory. One owner/device/stream; no concurrent calls.
++class Forest {
++public:
++    Forest()=default;
++    ~Forest();
++    Forest(const Forest&)=delete;
++    Forest& operator=(const Forest&)=delete;
++    cudaError_t init(int capacity,int batch_leaves,size_t max_bytes,
++                     const float* scaled_anchors,cudaStream_t stream);
++    cudaError_t append(const __half* k,const __half* v,int first_leaf,int leaf_count);
++    cudaError_t truncate(int accepted_tokens);
++    // Native q is unscaled [16,256]. IDs are sorted, unique, causal token IDs.
++    // lam=0 exactly native sparse attention. lam>0 applies a weight to the
++    // unselected complement; accepted nodes represent only disjoint far tokens.
++    // rho is a heuristic, not a certified approximation error bound.
++    cudaError_t plan(const float* q,const int32_t* selected,int nselected,
++                     int tokens,float lam,float rho,bool force_exact=false);
++    // Device bitmask per logical 64-cell leaf; bit j means query head j needs
++    // exact KV. Caller can copy this plan to schedule native page residency.
++    const unsigned* exact_masks() const { return masks_; }
++    int planned_leaves() const { return planned_?(tokens_+L-1)/L:0; }
++    // Read at most batch_leaves from caller's native page pools; ranges MUST
++    // cover the planned logical leaves once, in order. No read of an absent
++    // page if the plan needs no cell there; missing required pages fail closed.
++    cudaError_t exact(const Pages& p,int first_leaf,int leaf_count);
++    // Synchronizes this research stream, checks device status and coverage;
++    // output is valid only on success. Before a new plan call finish or cancel.
++    cudaError_t finish(float* output);
++    cudaError_t cancel();
++    // Graph-safe evaluation of a prepared FP16 history. step[1] is the
++    // causal token count and step[3] the selected-ID count, both device-side.
++    // Allocate batch for every leaf before capture. No host waits or copies.
++    // One owner, no concurrent replays, and no growth of completed summaries
++    // inside this graph. Nonzero device status leaves output unpublished.
++    cudaError_t enqueue_graph(const Pages&,const float* q,const int32_t* ids,
++                              const int32_t* step,float lambda,float rho,bool force,
++                              float* output,int* device_status,int* live_position=nullptr);
++    // live_position is an owned device int, zero before the first replay.
++    // Consecutive one-token steps only. Reuse requires a fresh KV trajectory
++    // and a reset of live_position on the same stream before any replay.
++    size_t state_bytes() const { return bytes_; }
++    int closed_leaves() const { return closed_; }
++private:
++    void release();
++    cudaError_t clear_status();
++    cudaError_t checked();
++    cudaError_t outside_graph() const;
++    cudaStream_t stream_=nullptr;
++    float *a_=nullptr,*g_=nullptr,*u_=nullptr,*z_=nullptr,*r_=nullptr;
++    float *mass_=nullptr,*value_=nullptr,*pm_=nullptr,*pv_=nullptr;
++    unsigned* masks_=nullptr;
++    int* status_=nullptr;
++    int offsets_[MAX_LEVELS]={},sizes_[MAX_LEVELS]={};
++    int capacity_=0,batch_=0,levels_=0,total_=0,closed_=0;
++    int tokens_=0,cursor_=0,ns_=0;
++    const float* query_=nullptr;
++    const int32_t* ids_=nullptr;
++    float lam_=0;
++    size_t bytes_=0;
++    bool ready_=false,planned_=false;
++};
++} // namespace htrc_attn
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/far_attention_parity.cu
+@@ -0,0 +1,181 @@
++// Focused CUDA regression for far-attention block-uniform tree traversal.
++// Build separately from QSA indexer. A host-side timeout is mandatory.
++#include "far_attention.cuh"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++using namespace htrc_attn;
++#define CHECK(x) do {cudaError_t e=(x);if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",#x,cudaGetErrorString(e));return 2;}}while(0)
++
++int main(){
++    constexpr int N=256,P=4;
++    cudaStream_t stream;
++    CHECK(cudaStreamCreate(&stream));
++    __half *k,*v,*pk,*pv;float *a,*q,*out;int32_t *table,*ids;
++    const size_t bytes=N*H*D*sizeof(__half);
++    CHECK(cudaMalloc(&k,bytes));CHECK(cudaMalloc(&v,bytes));
++    CHECK(cudaMalloc(&pk,bytes));CHECK(cudaMalloc(&pv,bytes));
++    CHECK(cudaMalloc(&a,H*D*sizeof(float)));CHECK(cudaMalloc(&q,Q*D*sizeof(float)));
++    CHECK(cudaMalloc(&out,Q*D*sizeof(float)));CHECK(cudaMalloc(&table,N/P*sizeof(int32_t)));
++    CHECK(cudaMalloc(&ids,N*sizeof(int32_t)));
++    std::vector<__half> hk(N*H*D),hv(hk.size()),hpk(hk.size()),hpv(hk.size());
++    std::vector<float> ha(H*D,0.f),hq(Q*D,0.f),result(Q*D);
++    std::vector<int32_t> ht(N/P);
++    for(int i=0;i<N/P;++i)ht[i]=N/P-1-i; // deliberately permuted physical pages
++    for(int t=0;t<N;++t)for(int h=0;h<H;++h)for(int d=0;d<D;++d){
++        size_t i=((size_t)t*H+h)*D+d;
++        size_t p=(((size_t)ht[t/P]*H+h)*P+t%P)*D+d;
++        hk[i]=__float2half((float)((t+3*h+d)%17-8)/16.f);
++        hv[i]=__float2half((float)((t+7*h+3*d)%31-15)/16.f);
++        hpk[p]=hk[i];hpv[p]=hv[i];
++    }
++    CHECK(cudaMemcpyAsync(k,hk.data(),bytes,cudaMemcpyHostToDevice,stream));
++    CHECK(cudaMemcpyAsync(v,hv.data(),bytes,cudaMemcpyHostToDevice,stream));
++    CHECK(cudaMemcpyAsync(pk,hpk.data(),bytes,cudaMemcpyHostToDevice,stream));
++    CHECK(cudaMemcpyAsync(pv,hpv.data(),bytes,cudaMemcpyHostToDevice,stream));
++    CHECK(cudaMemcpyAsync(a,ha.data(),ha.size()*4,cudaMemcpyHostToDevice,stream));
++    CHECK(cudaMemcpyAsync(table,ht.data(),ht.size()*4,cudaMemcpyHostToDevice,stream));
++    int cases=0;
++    {
++      Forest f;
++      CHECK(f.init(N,1,16ull*1024*1024,a,stream));
++      Pages pages{pk,pv,table,P,N/P,N/P};
++      for(int n:{64,256}){
++        CHECK(f.append(k+(size_t)f.closed_leaves()*L*H*D,
++                       v+(size_t)f.closed_leaves()*L*H*D,
++                       f.closed_leaves(),n/L-f.closed_leaves()));
++        // Mode 0: lambda=0, skip unselected siblings.
++        // Mode 1: open selected root/leaf, accept disjoint siblings at anchor.
++        // Mode 2: force exact across every leaf.
++        // Mode 3: all tokens selected, every node opened, nonzero query.
++        for(int mode=0;mode<4;++mode){
++          std::vector<int32_t> selected;
++          if(mode==3){for(int t=0;t<n;++t)selected.push_back(t);}
++          else selected={0,7,31};
++          float lam=mode==0?0.f:0.1f;
++          bool force=mode==2;
++          std::fill(hq.begin(),hq.end(),0.f);
++          if(mode>=2)for(int j=0;j<Q;++j)for(int d=0;d<D;++d)
++              hq[j*D+d]=(float)((j+d)%9-4)/8.f;
++          CHECK(cudaMemcpyAsync(q,hq.data(),hq.size()*4,cudaMemcpyHostToDevice,stream));
++          CHECK(cudaMemcpyAsync(ids,selected.data(),selected.size()*4,cudaMemcpyHostToDevice,stream));
++          std::printf("START prefix=%d mode=%d\n",n,mode);std::fflush(stdout);
++          CHECK(f.plan(q,ids,(int)selected.size(),n,lam,1.f,force));
++          std::vector<unsigned> masks(n/L);
++          CHECK(cudaMemcpyAsync(masks.data(),f.exact_masks(),masks.size()*sizeof(unsigned),cudaMemcpyDeviceToHost,stream));
++          CHECK(cudaStreamSynchronize(stream));
++          for(int l=0;l<n/L;++l){
++              unsigned expected=(l==0||mode>=2)?0xffffu:0u;
++              if(masks[l]!=expected){std::fprintf(stderr,"mask mismatch prefix=%d mode=%d leaf=%d got=%x want=%x\n",n,mode,l,masks[l],expected);return 3;}
++          }
++          for(int l=0;l<n/L;++l)CHECK(f.exact(pages,l,1));
++          CHECK(f.finish(out));
++          CHECK(cudaMemcpy(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost));
++          double maxerr=0;
++          for(int j=0;j<Q;++j){
++            int h=j/G;std::vector<double> logits(n,-INFINITY);
++            double maxlog=-INFINITY;
++            for(int t=0;t<n;++t){
++                bool sel=std::binary_search(selected.begin(),selected.end(),t);
++                if(!sel&&lam==0)continue;
++                double dot=0;for(int d=0;d<D;++d)dot+=(double)hq[j*D+d]*__half2float(hk[((size_t)t*H+h)*D+d])/16.;
++                logits[t]=dot+(sel?0.:std::log((double)lam));maxlog=std::max(maxlog,logits[t]);
++            }
++            double denom=0;for(double x:logits)denom+=std::exp(x-maxlog);
++            for(int d=0;d<D;++d){
++                double y=0;for(int t=0;t<n;++t)y+=std::exp(logits[t]-maxlog)/denom*__half2float(hv[((size_t)t*H+h)*D+d]);
++                double error=std::abs(y-result[j*D+d]);
++                if(!std::isfinite(error)||error>2e-4){std::fprintf(stderr,"output mismatch prefix=%d mode=%d head=%d feature=%d err=%g\n",n,mode,j,d,error);return 4;}
++                maxerr=std::max(maxerr,error);
++            }
++          }
++          ++cases;std::printf("PASS prefix=%d mode=%d max_abs=%g\n",n,mode,maxerr);std::fflush(stdout);
++        }
++      }
++    }
++    {
++        Forest f;
++        int *step,*status;
++        CHECK(cudaMalloc(&step,4*sizeof(int)));CHECK(cudaMalloc(&status,sizeof(int)));
++        CHECK(f.init(N,4,16ull*1024*1024,a,stream));
++        CHECK(f.append(k,v,0,3));
++        Pages pages{pk,pv,table,P,N/P,N/P};
++        const int selected[]={0,7,31};
++        CHECK(cudaMemcpyAsync(ids,selected,sizeof(selected),cudaMemcpyHostToDevice,stream));
++        cudaGraph_t graph;cudaGraphExec_t exec;
++        CHECK(cudaStreamSynchronize(stream));
++        CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
++        CHECK(f.enqueue_graph(pages,q,ids,step,0.1f,1.f,false,out,status));
++        CHECK(cudaStreamEndCapture(stream,&graph));
++        CHECK(cudaGraphInstantiate(&exec,graph,0));
++        for(int n:{192,197,255}){
++            std::vector<float> expected(Q*D);
++            CHECK(f.plan(q,ids,3,n,0.1f,1.f,false));
++            CHECK(f.exact(pages,0,f.planned_leaves()));CHECK(f.finish(out));
++            CHECK(cudaMemcpy(expected.data(),out,expected.size()*4,cudaMemcpyDeviceToHost));
++            int hs[]={n-1,n,n/4,3},bad=-1;
++            CHECK(cudaMemcpyAsync(step,hs,sizeof(hs),cudaMemcpyHostToDevice,stream));
++            CHECK(cudaGraphLaunch(exec,stream));CHECK(cudaStreamSynchronize(stream));
++            CHECK(cudaMemcpy(&bad,status,sizeof(int),cudaMemcpyDeviceToHost));
++            CHECK(cudaMemcpy(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost));
++            if(bad||result!=expected){std::fprintf(stderr,"graph replay mismatch n=%d status=%d\n",n,bad);return 6;}
++        }
++        const auto previous=result;
++        int invalid[]={255,256,64,3},bad=0;
++        CHECK(cudaMemcpyAsync(step,invalid,sizeof(invalid),cudaMemcpyHostToDevice,stream));
++        CHECK(cudaGraphLaunch(exec,stream));CHECK(cudaStreamSynchronize(stream));
++        CHECK(cudaMemcpy(&bad,status,sizeof(int),cudaMemcpyDeviceToHost));
++        CHECK(cudaMemcpy(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost));
++        if(!bad||result!=previous){std::fprintf(stderr,"unsupported graph prefix published output\n");return 7;}
++        CHECK(cudaGraphExecDestroy(exec));CHECK(cudaGraphDestroy(graph));
++        CHECK(cudaFree(step));CHECK(cudaFree(status));
++        std::puts("PASS graph replay, three causal prefixes and unpublished invalid prefix");
++    }
++    {
++        Forest f,ref;
++        int *step,*status,*position;
++        CHECK(cudaMalloc(&step,4*sizeof(int)));CHECK(cudaMalloc(&status,sizeof(int)));
++        CHECK(cudaMalloc(&position,sizeof(int)));
++        CHECK(cudaMemsetAsync(position,0,sizeof(int),stream));
++        std::fill(hq.begin(),hq.end(),0.f);
++        CHECK(cudaMemcpyAsync(q,hq.data(),hq.size()*4,cudaMemcpyHostToDevice,stream));
++        CHECK(f.init(N,4,16ull*1024*1024,a,stream));CHECK(ref.init(N,4,16ull*1024*1024,a,stream));
++        Pages pages{pk,pv,table,P,N/P,N/P};
++        cudaGraph_t graph;cudaGraphExec_t exec;
++        CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
++        CHECK(f.enqueue_graph(pages,q,ids,step,0.1f,1.f,false,out,status,position));
++        CHECK(cudaStreamEndCapture(stream,&graph));CHECK(cudaGraphInstantiate(&exec,graph,0));
++        for(int n:{254,255,256}){
++            const int closed=ref.closed_leaves();
++            CHECK(ref.append(k+(size_t)closed*L*H*D,v+(size_t)closed*L*H*D,closed,n/L-closed));
++            CHECK(ref.plan(q,ids,3,n,0.1f,1.f,false));
++            CHECK(ref.exact(pages,0,ref.planned_leaves()));CHECK(ref.finish(out));
++            std::vector<float> expected(Q*D);
++            CHECK(cudaMemcpy(expected.data(),out,expected.size()*4,cudaMemcpyDeviceToHost));
++            int hs[]={n-1,n,n/4,3},bad=-1,at=-1;
++            CHECK(cudaMemcpyAsync(step,hs,sizeof(hs),cudaMemcpyHostToDevice,stream));
++            CHECK(cudaGraphLaunch(exec,stream));CHECK(cudaStreamSynchronize(stream));
++            CHECK(cudaMemcpy(&bad,status,sizeof(int),cudaMemcpyDeviceToHost));
++            CHECK(cudaMemcpy(&at,position,sizeof(int),cudaMemcpyDeviceToHost));
++            CHECK(cudaMemcpy(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost));
++            if(bad||at!=n||result!=expected){std::fprintf(stderr,"live graph mismatch n=%d status=%d pos=%d\n",n,bad,at);return 8;}
++        }
++        const auto previous=result;
++        int rewind[]={199,200,50,3},bad=0,at=0;
++        CHECK(cudaMemcpyAsync(step,rewind,sizeof(rewind),cudaMemcpyHostToDevice,stream));
++        CHECK(cudaGraphLaunch(exec,stream));CHECK(cudaStreamSynchronize(stream));
++        CHECK(cudaMemcpy(&bad,status,sizeof(int),cudaMemcpyDeviceToHost));
++        CHECK(cudaMemcpy(&at,position,sizeof(int),cudaMemcpyDeviceToHost));
++        CHECK(cudaMemcpy(result.data(),out,result.size()*4,cudaMemcpyDeviceToHost));
++        if(!bad||at!=256||result!=previous){std::fprintf(stderr,"live graph accepted a rewind\n");return 9;}
++        CHECK(cudaGraphExecDestroy(exec));CHECK(cudaGraphDestroy(graph));
++        CHECK(cudaFree(step));CHECK(cudaFree(status));CHECK(cudaFree(position));
++        std::puts("PASS live graph closes a leaf and merges parents without host synchronization");
++    }
++    CHECK(cudaFree(k));CHECK(cudaFree(v));CHECK(cudaFree(pk));CHECK(cudaFree(pv));
++    CHECK(cudaFree(a));CHECK(cudaFree(q));CHECK(cudaFree(out));CHECK(cudaFree(table));CHECK(cudaFree(ids));CHECK(cudaStreamDestroy(stream));
++    std::printf("PASS %d far-attention cases\n",cases);
++    return cases==8?0:5;
++}
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/modular_prefill.cu
+@@ -0,0 +1,211 @@
++#include "modular_prefill.hpp"
++#include "qsa_index.cuh"
++#include "strata/kernels/qsa_select.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++namespace htrc_modular {
++namespace {
++using namespace htrc_attn;
++constexpr int budget=2051,max_prefix=32768;
++constexpr size_t mib=1024ull*1024;
++bool sync(cudaStream_t s,cudaError_t e,const char* label,std::string& error){
++    if(e==cudaSuccess)e=cudaStreamSynchronize(s);
++    if(e==cudaSuccess)return true;
++    error=std::string("attention ")+label+": "+cudaGetErrorString(e);return false;
++}
++template<class T> bool allocate(T** p,size_t n,const char* label,std::string& error){
++    auto e=cudaMalloc(p,n*sizeof(T));
++    if(e==cudaSuccess)return true;
++    error=std::string("attention allocate ")+label+": "+cudaGetErrorString(e);return false;
++}
++class NativeSelector final:public Selector {
++public:
++    bool select(const Row& r,const int32_t*& ids,std::string&)override{
++        ids=r.native_ids;return true;
++    }
++};
++class TreeSelector final:public Selector {
++    htrc_qsa::Index index_;
++    float* scores_=nullptr;
++    int32_t* picked_=nullptr;
++    bool ready_=false;
++public:
++    ~TreeSelector()override{if(scores_)cudaFree(scores_);if(picked_)cudaFree(picked_);}
++    bool select(const Row& r,const int32_t*& ids,std::string& error)override{
++        int groups=r.tokens/4,stride=r.capacity/4+1;
++        if(!ready_){
++            if(!allocate(&scores_,stride,"index scores",error)||!allocate(&picked_,budget,"index ids",error)||
++               !sync(r.stream,index_.init(std::max(1,r.capacity/4),64*mib,r.stream),"index init",error))return false;
++            ready_=true;
++        }
++        if(!sync(r.stream,index_.update(r.pooled,groups),"index update",error)||
++           !sync(r.stream,index_.score(r.index_q,r.dead,r.tokens,r.width,scores_,stride),"index score",error))return false;
++        strata::kernels::qsa_block_topk(scores_,r.step,1,stride,budget,r.shape,picked_,r.stream,groups+1);
++        if(!sync(r.stream,cudaPeekAtLastError(),"native topk",error))return false;
++        std::vector<int32_t> native(r.width),got(r.width);
++        if(!sync(r.stream,cudaMemcpyAsync(native.data(),r.native_ids,r.width*sizeof(int32_t),cudaMemcpyDeviceToHost,r.stream),"native ids",error)||
++           !sync(r.stream,cudaMemcpyAsync(got.data(),picked_,r.width*sizeof(int32_t),cudaMemcpyDeviceToHost,r.stream),"tree ids",error))return false;
++        if(native!=got){error="attention tree selected-cell mismatch at prefix "+std::to_string(r.tokens);return false;}
++        ids=picked_;
++        std::fprintf(stderr,"attention selector=tree prefix=%d selected-cell parity=PASS\n",r.tokens);
++        return true;
++    }
++};
++class NativeOperator final:public Operator {
++public:
++    bool observe(const Row&,const int32_t*,const htrc_modules::Plan&,bool replace,
++                 const float*& result,std::string& error)override{
++        result=nullptr;
++        if(replace){error="native operator does not replace output";return false;}
++        return true;
++    }
++};
++__global__ void anchors(const float* q,float* a,bool zero){
++    int h=blockIdx.x,d=threadIdx.x;a[h*D+d]=zero?0.f:q[h*G*D+d]/16.f;
++}
++__global__ void gather(Pages p,int first,int count,__half* k,__half* v,int* status){
++    int t=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
++    if(t>=count)return;
++    int logical=first+t,lp=logical/p.page_size;
++    int phys=lp<p.logical_pages?p.table[lp]:-1;
++    if(phys<0||phys>=p.physical_pages){if(d==0&&h==0)atomicExch(status,1);return;}
++    size_t src=(((size_t)phys*H+h)*p.page_size+logical%p.page_size)*D+d;
++    size_t dst=((size_t)t*H+h)*D+d;
++    k[dst]=p.k[src];v[dst]=p.v[src];
++}
++// Shared first-order implementation. Different mathematical operators choose
++// their own anchor rule and exactness. It is not a full published Multipole
++// implementation: zero anchor is a controlled untrained first-order baseline.
++class ForestOperator:public Operator {
++    Forest forest_;
++    float *anchors_=nullptr,*out_=nullptr;
++    int* status_=nullptr;
++    __half *k_=nullptr,*v_=nullptr;
++    int batch_=0;
++    bool ready_=false;
++    const bool zero_,force_;
++    bool init(const Row& r,std::string& error){
++        batch_=std::min(16,(r.capacity+L-1)/L);
++        if(!allocate(&anchors_,H*D,"anchors",error)||!allocate(&out_,Q*D,"output",error)||
++           !allocate(&status_,1,"status",error)||!allocate(&k_,(size_t)batch_*L*H*D,"K scratch",error)||
++           !allocate(&v_,(size_t)batch_*L*H*D,"V scratch",error))return false;
++        anchors<<<H,D,0,r.stream>>>(r.q,anchors_,zero_);
++        if(!sync(r.stream,cudaPeekAtLastError(),"anchors",error)||
++           !sync(r.stream,forest_.init(r.capacity,batch_,64*mib,anchors_,r.stream),"forest init",error))return false;
++        ready_=true;return true;
++    }
++    bool extend(const Row& r,std::string& error){
++        while(forest_.closed_leaves()<r.tokens/L){
++            int first=forest_.closed_leaves(),count=std::min(batch_,r.tokens/L-first);
++            auto e=cudaMemsetAsync(status_,0,sizeof(int),r.stream);
++            if(e!=cudaSuccess)return sync(r.stream,e,"clear gather status",error);
++            gather<<<dim3(count*L,H),D,0,r.stream>>>(r.pages,first*L,count*L,k_,v_,status_);
++            if((e=cudaPeekAtLastError())!=cudaSuccess)return sync(r.stream,e,"gather launch",error);
++            int status=0;
++            if(!sync(r.stream,cudaMemcpyAsync(&status,status_,sizeof(int),cudaMemcpyDeviceToHost,r.stream),"gather",error))return false;
++            if(status){error="attention missing native KV page";return false;}
++            if(!sync(r.stream,forest_.append(k_,v_,first,count),"append",error))return false;
++        }
++        return true;
++    }
++    bool evaluate(const Row& r,const int32_t* ids,float lambda,float rho,bool force,std::string& error){
++        if(!sync(r.stream,forest_.plan(r.q,ids,r.width,r.tokens,lambda,rho,force),"plan",error))return false;
++        for(int first=0;first<forest_.planned_leaves();){
++            int count=std::min(batch_,forest_.planned_leaves()-first);
++            if(!sync(r.stream,forest_.exact(r.pages,first,count),"exact",error))return false;
++            first+=count;
++        }
++        return sync(r.stream,forest_.finish(out_),"finish",error);
++    }
++protected:
++    explicit ForestOperator(bool zero,bool force):zero_(zero),force_(force){}
++public:
++    ~ForestOperator()override{
++        if(anchors_)cudaFree(anchors_);if(out_)cudaFree(out_);if(status_)cudaFree(status_);
++        if(k_)cudaFree(k_);if(v_)cudaFree(v_);
++    }
++    bool observe(const Row& r,const int32_t* ids,const htrc_modules::Plan& plan,bool replace,
++                 const float*& result,std::string& error)override{
++        result=nullptr;
++        if((!ready_&&!init(r,error))||!extend(r,error)||!evaluate(r,ids,0.f,plan.rho,true,error))return false;
++        std::vector<float> ref(Q*D),got(Q*D);
++        if(!sync(r.stream,cudaMemcpyAsync(ref.data(),r.native_output,ref.size()*4,cudaMemcpyDeviceToHost,r.stream),"native output",error)||
++           !sync(r.stream,cudaMemcpyAsync(got.data(),out_,got.size()*4,cudaMemcpyDeviceToHost,r.stream),"exact output",error))return false;
++        double squared=0,norm=0;
++        for(size_t i=0;i<ref.size();++i){
++            if(!std::isfinite(ref[i])||!std::isfinite(got[i])){error="attention nonfinite parity output";return false;}
++            double d=(double)got[i]-ref[i];squared+=d*d;norm+=(double)ref[i]*ref[i];
++        }
++        double rel=std::sqrt(squared/std::max(norm,1e-20));
++        if(rel>0.02){error="attention lambda=0 parity failed: "+std::to_string(rel);return false;}
++        std::fprintf(stderr,"attention operator=%s prefix=%d exact_relL2=%.9g summaries=%d\n",plan.op.c_str(),r.tokens,rel,forest_.closed_leaves());
++        if(replace){
++            if(!evaluate(r,ids,plan.lambda,plan.rho,force_,error))return false;
++            result=out_;
++        }
++        return true;
++    }
++};
++class TreeFirstOperator final:public ForestOperator{public:TreeFirstOperator():ForestOperator(false,false){}};
++class DenseOperator final:public ForestOperator{public:DenseOperator():ForestOperator(true,true){}};
++class ZeroAnchorOperator final:public ForestOperator{public:ZeroAnchorOperator():ForestOperator(true,false){}};
++} // namespace
++std::unique_ptr<Selector> make_selector(const std::string& name){
++#define HTRC_ENTRY(id, cls) if(name==#id)return std::make_unique<cls>();
++    HTRC_SELECTOR_MODULES(HTRC_ENTRY)
++#undef HTRC_ENTRY
++    return nullptr;
++}
++std::unique_ptr<Operator> make_operator(const std::string& name){
++#define HTRC_ENTRY(id, cls, lam, rho) if(name==#id)return std::make_unique<cls>();
++    HTRC_OPERATOR_MODULES(HTRC_ENTRY)
++#undef HTRC_ENTRY
++    return nullptr;
++}
++bool Prefill::row(int capacity,int start,int tokens,const strata::kernels::QsaShapes& s,
++                  const float* pooled,const float* dead,const float* iq,const float* q,
++                  const int32_t* ids,const int32_t* step,const Pages& p,float* native_output,
++                  const htrc_modules::Plan& plan,bool replace,cudaStream_t stream,std::string& error){
++    cudaStreamCaptureStatus capture;
++    if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone){
++        error="attention modules are not CUDA Graph safe";return false;
++    }
++    if(!plan.experimental()||!htrc_modules::selector_exists(plan.selector)||!htrc_modules::operator_spec(plan.op)||
++       capacity<1||capacity>max_prefix||start!=seen_||tokens<=start||tokens>capacity||
++       (selector_&&(!(plan_==plan)||capacity_!=capacity||stream_!=stream))||
++       s.n_head!=Q||s.n_head_kv!=H||s.head_dim!=D||s.idx_n_head!=4||s.idx_dim!=128||
++       s.idx_block!=4||s.idx_top_k!=2048||s.page_size!=4||p.page_size!=4||
++       p.logical_pages<(tokens+3)/4||p.physical_pages<1||!p.k||!p.v||!p.table||
++       !pooled||!dead||!iq||!q||!ids||!step||!native_output||
++       !std::isfinite(plan.lambda)||plan.lambda<0.f||plan.lambda>1.f||!std::isfinite(plan.rho)||plan.rho<0.f||
++       replace!=(plan.replace&&tokens==capacity)||(replace&&(tokens<=budget||plan.lambda<=0.f))){
++        error="attention module geometry, ownership or plan mismatch";return false;
++    }
++    if(!selector_){
++        selector_=make_selector(plan.selector);operator_=make_operator(plan.op);
++        if(!selector_||!operator_){error="attention module factory unavailable";return false;}
++        plan_=plan;capacity_=capacity;stream_=stream;
++    }
++    int32_t hs[4];
++    if(!sync(stream,cudaMemcpyAsync(hs,step,sizeof(hs),cudaMemcpyDeviceToHost,stream),"step",error))return false;
++    int width=std::min(tokens,budget);
++    if(hs[0]!=tokens-1||hs[1]!=tokens||hs[2]!=tokens/4||hs[3]!=width){
++        error="attention module native step mismatch";return false;
++    }
++    Row row{capacity,start,tokens,width,s,pooled,dead,iq,q,ids,step,p,native_output,stream};
++    const int32_t* selected=nullptr;const float* output=nullptr;
++    if(!selector_->select(row,selected,error))return false;
++    if(!selected){error="attention selector returned no IDs";return false;}
++    if(!operator_->observe(row,selected,plan,replace,output,error))return false;
++    if((output!=nullptr)!=replace){error="attention operator violated publication contract";return false;}
++    if(replace){
++        if(!sync(stream,cudaMemcpyAsync(native_output,output,Q*D*sizeof(float),cudaMemcpyDeviceToDevice,stream),"publish output",error))return false;
++        std::fprintf(stderr,"attention replaced final prefill row: index=%s op=%s lambda=%.9g rho=%.9g\n",
++                     plan.selector.c_str(),plan.op.c_str(),plan.lambda,plan.rho);
++    }
++    seen_=tokens;return true;
++}
++} // namespace htrc_modular
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/modular_prefill.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++// Native module API v1: borrowed device buffers, one cold prefill owner/stream.
++// Modules may allocate private state, but may never own or modify model weights
++// or the authoritative KV pages. No graph capture or speculative decode in v1.
++#include "attention_modules.hpp"
++#include "far_attention.cuh"
++#include "strata/kernels/qsa.hpp"
++#include <memory>
++#include <string>
++
++namespace htrc_modular {
++struct Row {
++    int capacity,start,tokens,width;
++    const strata::kernels::QsaShapes& shape;
++    const float *pooled,*dead,*index_q,*q;
++    const int32_t *native_ids,*step;
++    const htrc_attn::Pages& pages;
++    const float* native_output;
++    cudaStream_t stream;
++};
++
++// Selector supplies sorted unique causal IDs in the native width/layout.
++// Borrowed result remains valid until the next call or destruction.
++class Selector {
++public:
++    virtual ~Selector()=default;
++    virtual bool select(const Row&,const int32_t*& selected,std::string& error)=0;
++};
++// An operator observes every prefix. It may maintain incremental private state.
++// It returns a private device output only for a requested replacement. The
++// coordinator, not the module, publishes that result to the engine.
++class Operator {
++public:
++    virtual ~Operator()=default;
++    virtual bool observe(const Row&,const int32_t* selected,
++                         const htrc_modules::Plan&,bool replace,
++                         const float*& result,std::string& error)=0;
++};
++std::unique_ptr<Selector> make_selector(const std::string& name);
++std::unique_ptr<Operator> make_operator(const std::string& name);
++
++class Prefill {
++public:
++    Prefill()=default;
++    Prefill(const Prefill&)=delete;
++    Prefill& operator=(const Prefill&)=delete;
++    bool row(int capacity,int start,int tokens,const strata::kernels::QsaShapes& shape,
++             const float* pooled,const float* dead,const float* index_q,const float* q,
++             const int32_t* native_ids,const int32_t* step,const htrc_attn::Pages& pages,
++             float* native_output,const htrc_modules::Plan& plan,bool replace,
++             cudaStream_t stream,std::string& error);
++    int seen()const{return seen_;}
++private:
++    std::unique_ptr<Selector> selector_;
++    std::unique_ptr<Operator> operator_;
++    htrc_modules::Plan plan_;
++    int seen_=0,capacity_=0;
++    cudaStream_t stream_=nullptr;
++};
++} // namespace htrc_modular
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/prefill_bridge.cu
+@@ -0,0 +1,140 @@
++#include "prefill_bridge.hpp"
++#include "strata/kernels/qsa_select.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++namespace htrc_bridge {
++namespace {
++using namespace htrc_attn;
++constexpr int budget=2051;
++constexpr int max_prefix=32768;
++constexpr size_t mib=1024ull*1024;
++__global__ void choose_anchors(const float* q,float* a){
++    int h=blockIdx.x,d=threadIdx.x;
++    a[h*D+d]=q[h*G*D+d]/16.f;
++}
++// Gather only newly closed leaves from the native page layout. The caller
++// guarantees page/host alias stability and stream ordering until completion.
++__global__ void gather(Pages p,int first,int count,__half* k,__half* v,int* status){
++    int t=blockIdx.x,h=blockIdx.y,d=threadIdx.x;
++    if(t>=count)return;
++    int logical=first+t,lp=logical/p.page_size;
++    int phys=lp<p.logical_pages?p.table[lp]:-1;
++    if(phys<0||phys>=p.physical_pages){
++        if(d==0&&h==0)atomicExch(status,1);
++        return;
++    }
++    size_t src=(((size_t)phys*H+h)*p.page_size+logical%p.page_size)*D+d;
++    size_t dst=((size_t)t*H+h)*D+d;
++    k[dst]=p.k[src];v[dst]=p.v[src];
++}
++}
++Prefill::~Prefill(){
++    if(scores_)cudaFree(scores_);if(anchors_)cudaFree(anchors_);
++    if(result_)cudaFree(result_);if(picked_)cudaFree(picked_);
++    if(status_)cudaFree(status_);if(k_)cudaFree(k_);if(v_)cudaFree(v_);
++}
++bool Prefill::sync(cudaError_t e,const char* context,std::string& err){
++    if(e==cudaSuccess)e=cudaStreamSynchronize(stream_);
++    if(e==cudaSuccess)return true;
++    err=std::string("HTRC ")+context+": "+cudaGetErrorString(e);return false;
++}
++bool Prefill::init(int cap,const float* q,cudaStream_t stream,std::string& err){
++    stream_=stream;capacity_=cap;batch_=std::min(16,(cap+L-1)/L);
++    auto alloc=[&](auto** p,size_t n,const char* label){
++        auto e=cudaMalloc(p,n*sizeof(**p));
++        if(e==cudaSuccess)return true;
++        err=std::string("HTRC allocate ")+label+": "+cudaGetErrorString(e);return false;
++    };
++    if(!alloc(&scores_,cap/4+1,"scores")||!alloc(&anchors_,H*D,"anchors")||
++       !alloc(&result_,Q*D,"result")||!alloc(&picked_,budget,"ids")||
++       !alloc(&status_,1,"status")||!alloc(&k_,(size_t)batch_*L*H*D,"K scratch")||
++       !alloc(&v_,(size_t)batch_*L*H*D,"V scratch"))return false;
++    choose_anchors<<<H,D,0,stream_>>>(q,anchors_);
++    if(!sync(cudaPeekAtLastError(),"anchors",err))return false;
++    if(!sync(index_.init(std::max(1,cap/4),64*mib,stream_),"index init",err)||
++       !sync(forest_.init(cap,batch_,64*mib,anchors_,stream_),"forest init",err))return false;
++    ready_=true;return true;
++}
++bool Prefill::extend(const Pages& p,int tokens,std::string& err){
++    int target=tokens/L;
++    while(forest_.closed_leaves()<target){
++        int first=forest_.closed_leaves(),count=std::min(batch_,target-first);
++        auto e=cudaMemsetAsync(status_,0,sizeof(int),stream_);
++        if(e!=cudaSuccess)return sync(e,"clear gather status",err);
++        gather<<<dim3(count*L,H),D,0,stream_>>>(p,first*L,count*L,k_,v_,status_);
++        e=cudaPeekAtLastError();if(e!=cudaSuccess)return sync(e,"paged gather launch",err);
++        int status=0;
++        if(!sync(cudaMemcpyAsync(&status,status_,sizeof(int),cudaMemcpyDeviceToHost,stream_),"paged gather",err))return false;
++        if(status){err="HTRC newly closed leaf has an absent KV page";return false;}
++        if(!sync(forest_.append(k_,v_,first,count),"append summaries",err))return false;
++    }
++    return true;
++}
++bool Prefill::evaluate(const Pages& p,const float* q,int tokens,int width,
++                       float lam,float rho,std::string& err){
++    if(!sync(forest_.plan(q,picked_,width,tokens,lam,rho),"far plan",err))return false;
++    for(int first=0;first<forest_.planned_leaves();){
++        int count=std::min(batch_,forest_.planned_leaves()-first);
++        if(!sync(forest_.exact(p,first,count),"paged exact",err))return false;
++        first+=count;
++    }
++    return sync(forest_.finish(result_),"far finish",err);
++}
++bool Prefill::row(int capacity,int start,int tokens,const strata::kernels::QsaShapes& s,
++                   const float* pooled,const float* dead,const float* iq,
++                   const float* q,const int32_t* native_ids,const int32_t* step,
++                   const Pages& p,float* native_output,bool replace,float lam,float rho,
++                   cudaStream_t stream,std::string& err){
++    cudaStreamCaptureStatus capture;
++    if(cudaStreamIsCapturing(stream,&capture)!=cudaSuccess||capture!=cudaStreamCaptureStatusNone){
++        err="HTRC cannot run inside CUDA Graph capture";return false;
++    }
++    if(capacity<1||capacity>max_prefix||start!=seen_||tokens<=start||tokens>capacity||
++       (ready_&&(capacity!=capacity_||stream!=stream_))||
++       s.n_head!=Q||s.n_head_kv!=H||s.head_dim!=D||s.idx_n_head!=4||s.idx_dim!=128||
++       s.idx_block!=4||s.idx_top_k!=2048||s.page_size!=4||p.page_size!=4||
++       p.logical_pages<(tokens+3)/4||p.physical_pages<1||!p.k||!p.v||!p.table||
++       !pooled||!dead||!iq||!q||!native_ids||!step||!native_output||
++       !std::isfinite(lam)||lam<0||!std::isfinite(rho)||rho<0||
++       (replace&&(tokens!=capacity||tokens<=budget||lam<=0))){
++        err="HTRC unsupported geometry, prefix, page state or replacement settings";return false;
++    }
++    if(!ready_&&!init(capacity,q,stream,err))return false;
++    int32_t hs[4];
++    if(!sync(cudaMemcpyAsync(hs,step,sizeof(hs),cudaMemcpyDeviceToHost,stream_),"step",err))return false;
++    int width=std::min(tokens,budget),groups=tokens/4;
++    if(hs[0]!=tokens-1||hs[1]!=tokens||hs[2]!=groups||hs[3]!=width){
++        err="HTRC native step metadata mismatch";return false;
++    }
++    if(!sync(index_.update(pooled,groups),"index update",err)||
++       !sync(index_.score(iq,dead,tokens,width,scores_,capacity_/4+1),"index score",err))return false;
++    strata::kernels::qsa_block_topk(scores_,step,1,capacity_/4+1,budget,s,picked_,stream_,groups+1);
++    if(!sync(cudaPeekAtLastError(),"native topk",err))return false;
++    std::vector<int32_t> expected(width),actual(width);
++    if(!sync(cudaMemcpyAsync(expected.data(),native_ids,width*sizeof(int32_t),cudaMemcpyDeviceToHost,stream_),"native ids",err)||
++       !sync(cudaMemcpyAsync(actual.data(),picked_,width*sizeof(int32_t),cudaMemcpyDeviceToHost,stream_),"tree ids",err))return false;
++    if(expected!=actual){err="HTRC native selected-cell mismatch at prefix "+std::to_string(tokens);return false;}
++    if(!extend(p,tokens,err)||!evaluate(p,q,tokens,width,0.f,rho,err))return false;
++    std::vector<float> ref(Q*D),got(Q*D);
++    if(!sync(cudaMemcpyAsync(ref.data(),native_output,ref.size()*sizeof(float),cudaMemcpyDeviceToHost,stream_),"native output",err)||
++       !sync(cudaMemcpyAsync(got.data(),result_,got.size()*sizeof(float),cudaMemcpyDeviceToHost,stream_),"exact output",err))return false;
++    double squared=0,norm=0;
++    for(size_t i=0;i<ref.size();++i){
++        if(!std::isfinite(ref[i])||!std::isfinite(got[i])){err="HTRC nonfinite output";return false;}
++        double d=(double)got[i]-ref[i];squared+=d*d;norm+=(double)ref[i]*ref[i];
++    }
++    double rel=std::sqrt(squared/std::max(norm,1e-20));
++    if(rel>0.02){err="HTRC lambda=0 attention parity failed at prefix "+std::to_string(tokens)+", relative L2 "+std::to_string(rel);return false;}
++    std::fprintf(stderr,"HTRC native prefill: prefix=%d selected-cell parity=PASS exact_relL2=%.9g summaries=%d source_pages=%d\n",
++                 tokens,rel,forest_.closed_leaves(),p.physical_pages);
++    if(replace){
++        if(!evaluate(p,q,tokens,width,lam,rho,err))return false;
++        if(!sync(cudaMemcpyAsync(native_output,result_,Q*D*sizeof(float),cudaMemcpyDeviceToDevice,stream_),"replace final row",err))return false;
++        std::fprintf(stderr,"HTRC native prefill: final row replaced, lambda=%.9g rho=%.9g\n",lam,rho);
++    }
++    seen_=tokens;return true;
++}
++}
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/prefill_bridge.hpp
+@@ -0,0 +1,44 @@
++// Opt-in, host-controlled bridge for one cold Qwen4 GGUF prefill.
++// Borrows native pooled index keys and FP16 KV pages. No CUDA Graph capture.
++// The bridge owns no sequence cache and must not outlive the prompt invocation.
++#pragma once
++#include "qsa_index.cuh"
++#include "far_attention.cuh"
++#include "strata/kernels/qsa.hpp"
++#include <string>
++
++namespace htrc_bridge {
++class Prefill {
++public:
++    Prefill()=default;
++    ~Prefill();
++    Prefill(const Prefill&)=delete;
++    Prefill& operator=(const Prefill&)=delete;
++
++    // One last query row per chunk, physical layer 3 only. Native scores and
++    // native attention have already run. Check their IDs and lambda=0 output.
++    // If replace is true, only the final sparse row is replaced by far-field
++    // attention AFTER both parity gates pass. Not a performance benchmark.
++    bool row(int capacity,int start,int tokens,const strata::kernels::QsaShapes& shape,
++             const float* pooled,const float* dead,const float* index_q,
++             const float* q,const int32_t* native_ids,const int32_t* step,
++             const htrc_attn::Pages& pages,float* native_output,
++             bool replace,float lam,float rho,cudaStream_t stream,std::string& err);
++
++    int seen() const {return seen_;}
++private:
++    bool init(int capacity,const float* q,cudaStream_t stream,std::string& err);
++    bool extend(const htrc_attn::Pages& p,int tokens,std::string& err);
++    bool evaluate(const htrc_attn::Pages& p,const float* q,int tokens,int width,
++                  float lam,float rho,std::string& err);
++    bool sync(cudaError_t e,const char* context,std::string& err);
++    cudaStream_t stream_=nullptr;
++    htrc_qsa::Index index_;
++    htrc_attn::Forest forest_;
++    float *scores_=nullptr,*anchors_=nullptr,*result_=nullptr;
++    int32_t *picked_=nullptr,*status_=nullptr;
++    __half *k_=nullptr,*v_=nullptr;
++    int capacity_=0,batch_=0,seen_=0;
++    bool ready_=false;
++};
++}
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/qsa_index.cu
+@@ -0,0 +1,260 @@
++#include "qsa_index.cuh"
++#include <algorithm>
++#include <climits>
++#include <cmath>
++#include <cfloat>
++#include <math_constants.h>
++
++namespace htrc_qsa {
++namespace {
++constexpr unsigned mask=0xffffffffu;
++constexpr int threads=128, warps=threads/32;
++
++// All operations used for the geometric bound round upwards. The stored
++// center itself can be rounded arbitrarily: the radius encloses the stored center.
++__device__ float sum_up(float x) {
++    for(int d=16;d;d>>=1) x=__fadd_ru(x,__shfl_xor_sync(mask,x,d));
++    return x;
++}
++__device__ float dist_up(const float* a,const float* b,int lane) {
++    float x=0;
++    for(int i=lane*4;i<lane*4+4;++i){
++        float d=fmaxf(__fsub_ru(a[i],b[i]),__fsub_ru(b[i],a[i]));
++        x=__fadd_ru(x,__fmul_ru(d,d));
++    }
++    return __fsqrt_ru(sum_up(x));
++}
++
++// One warp per newly completed node; no reads of open nodes.
++__global__ void build_nodes(const float* src,const float* child_r,int child_count,
++                            int begin,int end,float* centers,float* radii) {
++    int j=begin+(int)blockIdx.x*warps+threadIdx.x/32;
++    int lane=threadIdx.x%32;
++    if(j>=end)return;
++    float* c=centers+(size_t)j*dim;
++    const float* x=src+(size_t)j*child_count*dim;
++    bool bad=false;
++    for(int i=lane*4;i<lane*4+4;++i){
++        float z=0;
++        for(int a=0;a<child_count;++a){
++            float v=x[a*dim+i];
++            if(!isfinite(v)||fabsf(v)>1e6f){bad=true;v=0;}
++            z+=v;
++        }
++        c[i]=z/child_count;
++    }
++    __syncwarp(mask);
++    bool bad_node=__any_sync(mask,bad);
++    float r=0;
++    if(!bad_node){
++        for(int a=0;a<child_count;++a){
++            float cr=child_r?child_r[(size_t)j*child_count+a]:0.f;
++            if(!isfinite(cr)){r=CUDART_INF_F;break;}
++            r=fmaxf(r,__fadd_ru(cr,dist_up(c,x+a*dim,lane)));
++        }
++    }else r=CUDART_INF_F;
++    if(lane==0)radii[j]=r;
++}
++
++// Preserve Strata's native warp score expression (qsa_select.cu, pinned
++// upstream). Build flags, contraction, denorm handling and ordering still
++// require native bitwise comparison. No --use_fast_math.
++__device__ float native_score(const float* q,const float* k,int lane){
++    const float4 k4=*reinterpret_cast<const float4*>(k+lane*4);
++    float score=0;
++    for(int h=0;h<heads;++h){
++        const float4 q4=*reinterpret_cast<const float4*>(q+h*dim+lane*4);
++        float d=k4.x*q4.x+k4.y*q4.y+k4.z*q4.z+k4.w*q4.w;
++        for(int o=16;o;o>>=1)d+=__shfl_xor_sync(mask,d,o);
++        score+=d>0.f?d:0.f;
++    }
++    return score;
++}
++
++__global__ void seed_scores(const float* keys,const float* q,int n,int ns,float* out){
++    int j=(int)blockIdx.x*warps+threadIdx.x/32,lane=threadIdx.x%32;
++    if(j>=ns)return;
++    int i=(int)((int64_t)j*n/ns);
++    float s=native_score(q,keys+(size_t)i*dim,lane);
++    if(lane==0)out[j]=s;
++}
++
++// The kth sampled full-group score is a LOWER bound for the weighted
++// cell cutoff: each sampled group contributes four cells. Use ceil(width/4)
++// full groups, so no assumption about the tail's dominance is necessary.
++// A positive IEEE float's unsigned bits are ordered numerically.
++__global__ void seed_cutoff(const float* seed,int ns,int need,const float* q,float* cut){
++    __shared__ unsigned hist[256], prefix;
++    __shared__ int rank,bad;
++    int t=threadIdx.x;
++    if(t==0){prefix=0;rank=need;bad=(need<1||need>ns);}
++    __syncthreads();
++    for(int i=t;i<heads*dim;i+=blockDim.x)
++        if(!isfinite(q[i])||fabsf(q[i])>1e6f)atomicExch(&bad,1);
++    for(int i=t;i<ns;i+=blockDim.x)
++        if(!isfinite(seed[i])||seed[i]<0.f)atomicExch(&bad,1);
++    __syncthreads();
++    if(bad){if(t==0)*cut=-CUDART_INF_F;return;}
++    for(int shift=24;shift>=0;shift-=8){
++        hist[t]=0;__syncthreads();
++        unsigned hi=shift==24?0u:(0xffffffffu<<(shift+8));
++        for(int i=t;i<ns;i+=blockDim.x){
++            unsigned bits=__float_as_uint(seed[i]+0.f);
++            if((bits&hi)==prefix)atomicAdd(hist+((bits>>shift)&255u),1u);
++        }
++        __syncthreads();
++        if(t==0){
++            int d=255;
++            while(d>0&&rank>(int)hist[d]){rank-=hist[d];--d;}
++            prefix|=(unsigned)d<<shift;
++        }
++        __syncthreads();
++    }
++    if(t==0)*cut=__uint_as_float(prefix);
++}
++
++// A conservative sphere upper bound for the native FP32 ReLU head sum.
++// For a finite bounded query, the exact dot is <= q.c + ||q|| r.
++// sum |q_i k_i| <= sum |q_i c_i| + ||q|| r. Allow a deliberately
++// generous 64*FLT_EPSILON per dot and final sum (native dot has a short
++// multiply/add chain plus 5 shuffle stages). The absolute floor covers
++// subnormal rounding/flush; invalid nodes never prune. This still needs
++// verification against the actual native compilation and test vectors.
++__device__ float score_bound(const float* q,const float* c,float r,int lane){
++    if(!isfinite(r))return CUDART_INF_F;
++    float sum=0;
++    constexpr float eps=64.f*FLT_EPSILON;
++    for(int h=0;h<heads;++h){
++        float dot=0,absdot=0,norm2=0;
++        for(int i=lane*4;i<lane*4+4;++i){
++            float a=q[h*dim+i],b=c[i];
++            dot=__fadd_ru(dot,__fmul_ru(a,b));
++            absdot=__fadd_ru(absdot,__fmul_ru(fabsf(a),fabsf(b)));
++            norm2=__fadd_ru(norm2,__fmul_ru(a,a));
++        }
++        dot=sum_up(dot);absdot=sum_up(absdot);norm2=sum_up(norm2);
++        float slack=__fmul_ru(__fsqrt_ru(norm2),r);
++        float err=__fadd_ru(__fmul_ru(eps,__fadd_ru(absdot,slack)),1e-30f);
++        float upper=__fadd_ru(__fadd_ru(dot,slack),err);
++        sum=__fadd_ru(sum,fmaxf(upper,0.f));
++    }
++    return __fadd_ru(sum,__fadd_ru(__fmul_ru(sum,eps),1e-30f));
++}
++
++// Completed nodes at a level either have a completed parent or are roots
++// of the current prefix's forest. Open parent nodes must never gate roots.
++__global__ void mark_nodes(const float* c,const float* r,int n,const int* parent,
++                           int parent_n,const float* q,const float* cut,int* live){
++    int j=(int)blockIdx.x*warps+threadIdx.x/32,lane=threadIdx.x%32;
++    if(j>=n)return;
++    if(parent&&j/4<parent_n&&!parent[j/4]){if(lane==0)live[j]=0;return;}
++    float threshold=*cut;
++    bool keep=true;
++    if(isfinite(threshold)){
++        float upper=score_bound(q,c+(size_t)j*dim,r[j],lane);
++        // Strictly below only; ties must survive to native radix selection.
++        keep=!isfinite(upper)||upper>=threshold;
++    }
++    if(lane==0)live[j]=keep?1:0;
++}
++
++__global__ void final_scores(const float* keys,const float* dead,const float* q,
++                             int n,int tail,const int* live,bool dense,float* out){
++    int j=(int)blockIdx.x*warps+threadIdx.x/32,lane=threadIdx.x%32;
++    if(j>n)return;
++    if(j<n&&!dense&&j/leaf<n/leaf&&!live[j/leaf]){
++        if(lane==0)out[j]=-CUDART_INF_F;
++        return;
++    }
++    float s=native_score(q,j==n?dead:keys+(size_t)j*dim,lane);
++    if(lane==0)out[j]=s+(j==n&&tail?1e9f:0.f);
++}
++
++int grid(int n){return (n+warps-1)/warps;}
++cudaError_t launched(){return cudaPeekAtLastError();}
++bool aligned16(const void* p){return p&&(reinterpret_cast<uintptr_t>(p)%16==0);}
++} // namespace
++
++Index::~Index(){release();}
++void Index::release(){
++    // Caller must destroy on the same CUDA device, after all borrowers are done.
++    if(centers_)cudaFree(centers_);
++    if(radii_)cudaFree(radii_);
++    if(live_)cudaFree(live_);
++    if(seeds_)cudaFree(seeds_);
++    if(cut_)cudaFree(cut_);
++    centers_=radii_=seeds_=cut_=nullptr;live_=nullptr;keys_=nullptr;
++    ready_=false;capacity_=groups_=levels_=total_=0;bytes_=0;
++}
++cudaError_t Index::init(int capacity,std::size_t max_bytes,cudaStream_t stream){
++    if(ready_||capacity<1||capacity>(INT_MAX-4)/4)return cudaErrorInvalidValue;
++    stream_=stream;capacity_=capacity;int s=leaf;
++    for(int n=capacity/leaf;n;n/=fanout){
++        if(levels_==max_levels){release();return cudaErrorInvalidValue;}
++        offset_[levels_]=total_;size_[levels_++]=s;total_+=n;
++        if(n>=fanout)s*=fanout;
++    }
++    bytes_=(size_t)total_*(dim+1)*sizeof(float)+(size_t)total_*sizeof(int)
++           +(seed_limit+1)*sizeof(float);
++    if(bytes_>max_bytes){release();return cudaErrorMemoryAllocation;}
++    cudaError_t e=cudaSuccess;
++    if(total_){
++        if((e=cudaMalloc(&centers_,(size_t)total_*dim*sizeof(float)))!=cudaSuccess||
++           (e=cudaMalloc(&radii_,(size_t)total_*sizeof(float)))!=cudaSuccess||
++           (e=cudaMalloc(&live_,(size_t)total_*sizeof(int)))!=cudaSuccess){
++            release();return e;
++        }
++    }
++    if((e=cudaMalloc(&seeds_,seed_limit*sizeof(float)))!=cudaSuccess||
++       (e=cudaMalloc(&cut_,sizeof(float)))!=cudaSuccess){release();return e;}
++    ready_=true;return cudaSuccess;
++}
++cudaError_t Index::reset(){
++    if(!ready_)return cudaErrorInvalidValue;
++    groups_=0;keys_=nullptr;return cudaSuccess;
++}
++cudaError_t Index::truncate(int accepted){
++    if(!ready_||accepted<0||accepted>groups_)return cudaErrorInvalidValue;
++    groups_=accepted;return cudaSuccess;
++}
++cudaError_t Index::update(const float* pooled,int completed){
++    if(!ready_||!aligned16(pooled)||(keys_&&keys_!=pooled)||completed<groups_||completed>capacity_)
++        return cudaErrorInvalidValue;
++    for(int l=0;l<levels_;++l){
++        int lo=groups_/size_[l],hi=completed/size_[l];
++        if(lo==hi)break;
++        int off=offset_[l],prev=l?offset_[l-1]:0;
++        const float* src=l?centers_+(size_t)prev*dim:pooled;
++        const float* r=l?radii_+prev:nullptr;
++        build_nodes<<<grid(hi-lo),threads,0,stream_>>>(src,r,l?fanout:leaf,lo,hi,
++                                                      centers_+(size_t)off*dim,radii_+off);
++        auto e=launched();if(e!=cudaSuccess)return e;
++    }
++    keys_=pooled;groups_=completed;return cudaSuccess;
++}
++cudaError_t Index::score(const float* q,const float* dead,int tokens,int width,
++                         float* scores,int score_capacity,bool dense){
++    if(!ready_||!keys_||!aligned16(q)||!aligned16(dead)||!scores||tokens<1||
++       width!=std::min(tokens,2051)||tokens/4>groups_||tokens/4>=score_capacity)
++        return cudaErrorInvalidValue;
++    int n=tokens/4,tail=tokens%4,ns=std::min(n,seed_limit),need=(width+3)/4;
++    dense=dense||n<leaf||tokens<=width||ns<need;
++    if(!dense){
++        seed_scores<<<grid(ns),threads,0,stream_>>>(keys_,q,n,ns,seeds_);
++        auto e=launched();if(e!=cudaSuccess)return e;
++        seed_cutoff<<<1,256,0,stream_>>>(seeds_,ns,need,q,cut_);
++        e=launched();if(e!=cudaSuccess)return e;
++        for(int l=levels_-1;l>=0;--l){
++            int count=n/size_[l];if(!count)continue;
++            int off=offset_[l];
++            const int* parent=l+1<levels_?live_+offset_[l+1]:nullptr;
++            int parent_n=l+1<levels_?n/size_[l+1]:0;
++            mark_nodes<<<grid(count),threads,0,stream_>>>(centers_+(size_t)off*dim,radii_+off,
++                                                count,parent,parent_n,q,cut_,live_+off);
++            e=launched();if(e!=cudaSuccess)return e;
++        }
++    }
++    final_scores<<<grid(n+1),threads,0,stream_>>>(keys_,dead,q,n,tail,live_,dense,scores);
++    return launched();
++}
++} // namespace htrc_qsa
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/qsa_index.cuh
+@@ -0,0 +1,51 @@
++// Native CUDA QSA index experiment for Strata qwen4exp.
++// One owner = one layer, sequence and CUDA stream. Borrow the native FP32 pooled keys.
++// No model/runtime dependency; use the existing Strata weighted-cell top-k downstream.
++#pragma once
++#include <cuda_runtime.h>
++#include <cstddef>
++#include <cstdint>
++
++namespace htrc_qsa {
++constexpr int dim=128, heads=4, leaf=16, fanout=4, seed_limit=2048, max_levels=16;
++
++// Host-controlled first implementation. Not graph-capture safe: prefix/launch sizes
++// are host values. Do not call it from Strata's recorded verifier graph.
++class Index {
++public:
++    Index()=default;
++    ~Index();
++    Index(const Index&)=delete;
++    Index& operator=(const Index&)=delete;
++
++    // Fixed capacity in completed four-token groups; no raw key copy.
++    cudaError_t init(int capacity, std::size_t max_bytes, cudaStream_t stream);
++    // Pooled pointer must remain stable until reset; old completed keys immutable.
++    // Append launches only the nodes newly closed since the previous update.
++    cudaError_t update(const float* pooled, int completed_groups);
++    // Call before any overwrite of a rejected suffix, cache replacement, or reuse.
++    cudaError_t truncate(int accepted_groups);
++    cudaError_t reset();
++    // q [4,128], dead [128], scores [at least groups+1], all device pointers.
++    // Visible tokens may be an earlier prefix of the indexed keys (causal prefill).
++    // Output matches the score layout of Strata's qsa_block_topk. Pruned complete
++    // groups get -inf. Native partial tail gets its +1e9 bias, zero-weight spare
++    // entry is still scored. No claim of native bitwise parity until GPU test.
++    // Caller sets width=min(tokens,2051). groups=floor(tokens/4).
++    // 'dense' explicitly bypasses all pruning for parity/fallback.
++    cudaError_t score(const float* q,const float* dead,int tokens,int width,
++                      float* scores,int score_capacity,bool dense=false);
++    std::size_t state_bytes() const {return bytes_;}
++    int groups() const {return groups_;}
++private:
++    void release();
++    cudaStream_t stream_=nullptr;
++    const float* keys_=nullptr;
++    float *centers_=nullptr,*radii_=nullptr,*seeds_=nullptr,*cut_=nullptr;
++    int* live_=nullptr;
++    int capacity_=0,groups_=0,levels_=0,total_=0;
++    int offset_[max_levels]={}, size_[max_levels]={};
++    std::size_t bytes_=0;
++    bool ready_=false;
++};
++} // namespace htrc_qsa
+--- /dev/null
++++ b/engine/src/kernels/cuda/htrc/qsa_parity.cu
+@@ -0,0 +1,83 @@
++// GPU parity test against Strata's own weighted-cell selector.
++// Run only on CUDA. Failure is nonzero; no CPU substitute.
++#include "qsa_index.cuh"
++#include "strata/kernels/qsa_select.hpp"
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++using namespace strata::kernels;
++#define CUDA(x) do { auto e=(x); if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",#x,cudaGetErrorString(e));return 2;} }while(0)
++int main(){
++    constexpr int capacity=8192, D=128, cap=2051, stride=capacity+1;
++    const auto shape=qsa_real_shapes();
++    if(shape.n_head!=16||shape.n_head_kv!=2||shape.idx_dim!=D||
++       shape.idx_n_head!=4||shape.idx_block!=4||shape.idx_top_k!=2048)return 3;
++    cudaStream_t stream; CUDA(cudaStreamCreate(&stream));
++    float *keys,*q,*dead,*native,*tree; int32_t *step,*a,*b;
++    CUDA(cudaMalloc(&keys,capacity*D*sizeof(float)));
++    CUDA(cudaMalloc(&q,4*D*sizeof(float))); CUDA(cudaMalloc(&dead,D*sizeof(float)));
++    CUDA(cudaMalloc(&native,stride*sizeof(float))); CUDA(cudaMalloc(&tree,stride*sizeof(float)));
++    CUDA(cudaMalloc(&step,4*sizeof(int32_t))); CUDA(cudaMalloc(&a,cap*sizeof(int32_t))); CUDA(cudaMalloc(&b,cap*sizeof(int32_t)));
++    int cases=0; std::mt19937 rng(19); std::normal_distribution<float> normal(0.f,1.f);
++    std::vector<float> hk(capacity*D),hq(4*D),hd(D),sn(stride),st(stride);
++    std::vector<int32_t> ha(cap),hb(cap);
++    {
++      htrc_qsa::Index index;
++      CUDA(index.init(capacity,64ull*1024*1024,stream));
++      for(int pattern=0;pattern<3;++pattern){
++        CUDA(index.reset());
++        for(auto& x:hk)x=pattern==1?0.f:normal(rng);
++        for(auto& x:hq)x=pattern==1?0.f:normal(rng);
++        for(auto& x:hd)x=pattern==1?0.f:normal(rng);
++        if(pattern==2){
++            std::fill(hk.begin(),hk.end(),0.f);std::fill(hq.begin(),hq.end(),0.f);
++            for(int j=0;j<capacity;++j)hk[j*D]=j<1024?10.f:-10.f;
++            for(int h=0;h<4;++h)hq[h*D]=1.f;
++        }
++        CUDA(cudaMemcpyAsync(keys,hk.data(),hk.size()*4,cudaMemcpyHostToDevice,stream));
++        CUDA(cudaMemcpyAsync(q,hq.data(),hq.size()*4,cudaMemcpyHostToDevice,stream));
++        CUDA(cudaMemcpyAsync(dead,hd.data(),hd.size()*4,cudaMemcpyHostToDevice,stream));
++        for(int n:{1,2051,2052,2053,2054,2055,4096,8193,16384,32768,8193,16385}){
++            int groups=n/4,width=std::min(n,cap);
++            if(groups<index.groups()){
++                CUDA(index.truncate(groups));
++                // Replace a discarded suffix. Never alter the accepted prefix.
++                for(int j=groups*D;j<capacity*D;++j)hk[j]=normal(rng);
++                CUDA(cudaMemcpyAsync(keys+groups*D,hk.data()+groups*D,(capacity-groups)*D*4,cudaMemcpyHostToDevice,stream));
++            }
++            CUDA(index.update(keys,groups));
++            int32_t hs[4]={n-1,n,groups,width};
++            CUDA(cudaMemcpyAsync(step,hs,sizeof(hs),cudaMemcpyHostToDevice,stream));
++            qsa_block_scores(keys,dead,q,step,1,stride,shape,native,stream,groups+1);
++            qsa_block_topk(native,step,1,stride,cap,shape,a,stream,groups+1);
++            CUDA(index.score(q,dead,n,width,tree,stride,true));
++            CUDA(cudaMemcpyAsync(sn.data(),native,(groups+1)*4,cudaMemcpyDeviceToHost,stream));
++            CUDA(cudaMemcpyAsync(st.data(),tree,(groups+1)*4,cudaMemcpyDeviceToHost,stream));
++            CUDA(cudaStreamSynchronize(stream));
++            if(!std::equal(sn.begin(),sn.begin()+groups+1,st.begin())){
++                std::fprintf(stderr,"dense score mismatch pattern=%d prefix=%d\n",pattern,n);return 4;
++            }
++            CUDA(index.score(q,dead,n,width,tree,stride));
++            qsa_block_topk(tree,step,1,stride,cap,shape,b,stream,groups+1);
++            CUDA(cudaMemcpyAsync(ha.data(),a,width*4,cudaMemcpyDeviceToHost,stream));
++            CUDA(cudaMemcpyAsync(hb.data(),b,width*4,cudaMemcpyDeviceToHost,stream));
++            CUDA(cudaMemcpyAsync(st.data(),tree,(groups+1)*4,cudaMemcpyDeviceToHost,stream));
++            CUDA(cudaStreamSynchronize(stream));
++            if(!std::equal(ha.begin(),ha.begin()+width,hb.begin())){
++                std::fprintf(stderr,"selected-cell mismatch pattern=%d prefix=%d\n",pattern,n);return 5;
++            }
++            int pruned=0;for(int i=0;i<groups;++i)if(st[i]<0)++pruned;
++            std::printf("pattern=%d prefix=%d pruned=%d/%d parity=PASS\n",pattern,n,pruned,groups);
++            ++cases;
++        }
++      }
++      CUDA(cudaStreamSynchronize(stream));
++    }
++    CUDA(cudaFree(keys));CUDA(cudaFree(q));CUDA(cudaFree(dead));CUDA(cudaFree(native));CUDA(cudaFree(tree));CUDA(cudaFree(step));CUDA(cudaFree(a));CUDA(cudaFree(b));CUDA(cudaStreamDestroy(stream));
++    std::printf("PASS %d cases; GPU synthetic only\n",cases);
++    return 0;
++}
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -71,6 +71,12 @@
+ #include "strata/kernels/qsa_pattn.hpp"
+ #include "strata/kernels/qsa_prompt_attn.hpp"
+ #include "strata/kernels/qsa_select.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "prefill_bridge.hpp"
++#include "modular_prefill.hpp"
++#include <cmath>
++#include <cstdlib>
++#endif
+ #include "strata/kernels/qsa_two_pass.hpp"
+ #include "strata/kernels/qsa_two_pass_status.hpp"
+ #include "strata/prefill/gemm.hpp"
+@@ -4311,6 +4317,41 @@
+                          (long long) g.n_layers, (long long) g.n_expert);
+     }
+     const bool kva_run = kva_why_not == nullptr;
++#ifdef STRATA_HTRC_PREFILL
++    htrc_bridge::Prefill htrc;
++    htrc_modular::Prefill modular;
++    const auto* hrequest=htrc_modules::active;
++    htrc_modules::Plan hplan;
++    if(hrequest&&!hrequest->resolve(hplan,err))return false;
++    const char* hmode=hrequest
++        ? (!hplan.experimental()?nullptr:hplan.replace?"replace":"check")
++        : std::getenv("STRATA_HTRC_PREFILL");
++    const bool hcheck=hmode&&std::string(hmode)=="check";
++    const bool hreplace=hmode&&std::string(hmode)=="replace";
++    const bool hactive=hcheck||hreplace;
++    float hlam=0.f,hrho=1.f;
++    if(hmode){
++        if(!hactive||pos0!=0||n<1||n>32768||LB!=0||LE!=(int64_t)g.n_layers||
++           hand_in_!=nullptr||next_!=nullptr||kva_run||kva.capture||
++           embd_rows!=nullptr||!tap_layers_.empty()||
++           (hreplace&&n<=2051)){
++            err="HTRC requires fresh one-stage text prefill; replace requires a sparse final row";return false;
++        }
++        if(hrequest){
++            hlam=hplan.lambda;hrho=hplan.rho;
++        }else if(hreplace){
++            const char* raw=std::getenv("STRATA_HTRC_LAMBDA");char* end=nullptr;
++            if(!raw||!*raw){err="HTRC replace requires explicit STRATA_HTRC_LAMBDA";return false;}
++            hlam=std::strtof(raw,&end);
++            if(*end||!std::isfinite(hlam)||hlam<=0.f||hlam>1.f){err="HTRC lambda must be in (0,1]";return false;}
++        }
++        if(const char* raw=hrequest?nullptr:std::getenv("STRATA_HTRC_RHO")){
++            char* end=nullptr;hrho=std::strtof(raw,&end);
++            if(end==raw||*end||!std::isfinite(hrho)||hrho<0.f){err="HTRC invalid rho";return false;}
++        }
++        std::fprintf(stderr,"HTRC: cold prefill, physical layer 3, last row per chunk, mode=%s\n",hmode);
++    }
++#endif
+     const int64_t kva_split = std::min<int64_t>(std::max<int64_t>(kva.split, 1), g.n_layers);
+     const int64_t kva_frontier = std::max<int64_t>(0, n - kva_suffix);
+     static KvaTap kva_capture;   // process-wide: one cold read at a time, so the per-layer position is enough
+@@ -5827,6 +5868,106 @@
+                         }
+                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                     pt.mark(kPfQsa, cs);
++
++#ifdef STRATA_HTRC_PREFILL
++                    if(hactive&&qsa_index==0){
++                        // Ordinary native QSA has already computed the original row.
++                        // Use its authoritative FP16 page storage; never duplicate a
++                        // full cache. Streamed mode uses the device alias of pinned
++                        // host KV with the native prefill identity table.
++                        if(l!=3||gated||st.kv_int8||st.kv_q4||st.kv_hybrid||st.kv_rot||
++                           (st.kv_mode!=0&&st.kv_mode!=1)||st.n_pages<1||
++                           st.n_pages>262144||st.n_slots<1||st.n_slots>st.n_pages||
++                           st.idx_pooled_rows<(p0+T)/4||
++                           p0+T>n||T<1||m.cap<strata::kernels::qsa_selection_width(p0+T,s)){
++                            err="HTRC unsupported QSA page layout or query row";return false;
++                        }
++                        htrc_attn::Pages hp;
++                        hp.k=reinterpret_cast<const __half*>(staged?st.host.k_pool:st.k_pool);
++                        hp.v=reinterpret_cast<const __half*>(staged?st.host.v_pool:st.v_pool);
++                        hp.table=staged?m.ident_table:st.page_table;
++                        hp.page_size=(int)s.page_size;hp.logical_pages=(int)st.n_pages;
++                        hp.physical_pages=(int)(staged?st.n_pages:st.n_slots);
++                        const int64_t t=T-1;
++                        const bool replacing=hreplace&&p0+T==n;
++                        if(hrequest){
++                            if(!modular.row((int)n,(int)p0,(int)(p0+T),s,st.idx_pooled,st.idx_dead,
++                                m.q_idx+t*kIdxQW,m.q+t*kQW,m.sel_ids+t*m.cap,
++                                m.steps_dev+t*strata::kernels::kStepCount,hp,m.attn+t*kQW,
++                                hplan,replacing,m.cs,err))return false;
++                        }else if(!htrc.row((int)n,(int)p0,(int)(p0+T),s,st.idx_pooled,st.idx_dead,
++                            m.q_idx+t*kIdxQW,m.q+t*kQW,m.sel_ids+t*m.cap,
++                            m.steps_dev+t*strata::kernels::kStepCount,hp,m.attn+t*kQW,
++                            replacing,hlam,hrho,m.cs,err))return false;
++                    }
++#endif
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++                    // HTRC research-only. Capture the native pre-gate result, not a new attention path.
++                    if (static const char* capture_base = std::getenv("STRATA_HTRC_CAPTURE");
++                        capture_base && *capture_base && qsa_index < 3) {
++                        const std::string htrc_path = std::string(capture_base) + ".layer-" + std::to_string(l) + ".raw";
++                        static int64_t htrc_prefix[3] = {}; // one isolated text trajectory
++                        int64_t& htrc_next = htrc_prefix[qsa_index];
++                        const int64_t hn = p0 + T, hb = hn / 4, ht = hn % 4;
++                        const int64_t hw = std::min<int64_t>(hn, 2051);
++                        const int64_t row = (T - 1) % m.sel_batch;
++                        const int32_t* hs = m.steps_host.data() + (T - 1) * strata::kernels::kStepCount;
++                        cudaStreamCaptureStatus hcap;
++                        if (hactive || s.n_head != 16 || s.n_head_kv != 2 || s.head_dim != 256 ||
++                            s.idx_n_head != 4 || s.idx_dim != 128 || s.idx_block != 4 || s.idx_top_k != 2048 ||
++                            gated || st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot ||
++                            !std::getenv("STRATA_SELECT_OLD") || !std::getenv("STRATA_PROMPT_ATTN_OLD") ||
++                            std::getenv("STRATA_IDX_FP16_CHECK") || std::getenv("STRATA_SELECT_TWO_PASS") ||
++                            p0 != htrc_next || T < 1 || hn < 2052 || hn > 32768 ||
++                            hb > st.idx_pooled_rows || hb + (ht != 0) > m.max_blocks || hw > m.cap ||
++                            hs[0] != hn-1 || hs[1] != hn || hs[2] != hb || hs[3] != hw ||
++                            cudaStreamIsCapturing(m.cs, &hcap) != cudaSuccess || hcap != cudaStreamCaptureStatusNone) {
++                            err = "HTRC capture refused: layer=" + std::to_string(l) +
++                                  " p0=" + std::to_string(p0) + " chunk=" + std::to_string(T) +
++                                  " prefix=" + std::to_string(hn) + " expected_p0=" + std::to_string(htrc_next) +
++                                  " step=" + std::to_string(hs[0]) + "," + std::to_string(hs[1]) +
++                                  "," + std::to_string(hs[2]) + "," + std::to_string(hs[3]) +
++                                  " expected_width=" + std::to_string(hw);
++                            return false;
++                        }
++                        std::vector<float> hk((size_t) T * 512), hv(hk.size()), hq(4096), ho(4096),
++                                           hiq(512), hik((size_t) hb * 128), hd(128, 0.f), hsc((size_t) hb + (ht != 0));
++                        std::vector<int32_t> hid((size_t) hw);
++                        auto hcopy = [&](void* dst, const void* src, size_t bytes) {
++                            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
++                        };
++                        // All previous operations for this layer are ordered on m.cs. In FP16 mode Kc/Vc
++                        // are exactly the token-major inputs to the native half-store; no FWHT rotation.
++                        bool hc_ok = hcopy(hk.data(), m.Kc, hk.size()*4) && hcopy(hv.data(), m.Vc, hv.size()*4) &&
++                                     hcopy(hq.data(), m.q + (T-1)*4096, hq.size()*4) &&
++                                     hcopy(ho.data(), m.attn + (T-1)*4096, ho.size()*4) &&
++                                     hcopy(hiq.data(), m.q_idx + (T-1)*512, hiq.size()*4) &&
++                                     hcopy(hik.data(), st.idx_pooled, hik.size()*4) &&
++                                     (!ht || hcopy(hd.data(), st.idx_dead, hd.size()*4)) &&
++                                     hcopy(hsc.data(), m.sel_scores + row*m.max_blocks, hsc.size()*4) &&
++                                     hcopy(hid.data(), m.sel_ids + (T-1)*m.cap, hid.size()*4);
++                        if (cudaStreamSynchronize(m.cs) != cudaSuccess || !hc_ok) {
++                            err = "HTRC capture: CUDA readback failed"; return false;
++                        }
++                        // Exclusive first create; never overwrite an earlier trajectory. A truncated
++                        // append is rejected by the reader. No writes to weights or KV state.
++                        std::FILE* hf = std::fopen(htrc_path.c_str(), p0 == 0 ? "wbx" : "ab");
++                        if (!hf) { err = "HTRC capture: cannot create/append local capture"; return false; }
++                        const int32_t hh[8] = {0x48545243, 2, (int32_t) l, (int32_t) p0,
++                                               (int32_t) T, (int32_t) hn, (int32_t) hb, (int32_t) hw};
++                        auto hwrite = [&](const void* src, size_t bytes) { return std::fwrite(src, 1, bytes, hf) == bytes; };
++                        const bool hw_ok = hwrite(hh, sizeof(hh)) && hwrite(tokens+c0, (size_t) T * sizeof(int64_t)) &&
++                                           hwrite(hk.data(), hk.size()*4) &&
++                                           hwrite(hv.data(), hv.size()*4) && hwrite(hq.data(), hq.size()*4) &&
++                                           hwrite(ho.data(), ho.size()*4) && hwrite(hiq.data(), hiq.size()*4) &&
++                                           hwrite(hik.data(), hik.size()*4) && hwrite(hd.data(), hd.size()*4) &&
++                                           hwrite(hsc.data(), hsc.size()*4) && hwrite(hid.data(), hid.size()*4);
++                        const int hclose = std::fclose(hf);
++                        if (!hw_ok || hclose != 0) { err = "HTRC capture: incomplete local write"; return false; }
++                        htrc_next = hn;
++                        std::fprintf(stderr, "HTRC capture: layer %d prefix %lld (FP16 KV)\n", (int) l, (long long) hn);
++                    }
++#endif
+                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+ #ifdef STRATA_WITH_LOOP
+@@ -8445,6 +8586,9 @@
+         }
+         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
+     }
++#ifdef STRATA_HTRC_PREFILL
++    if(hactive&&(hrequest?modular.seen():htrc.seen())!=n){err="HTRC requested but complete prefill trajectory was not observed";return false;}
++#endif
+     return true;
+ }
+ 
+@@ -10187,6 +10331,22 @@
+ }
+ 
+ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++#ifdef STRATA_HTRC_PREFILL
++    if(htrc_modules::active?htrc_modules::active->experimental():std::getenv("STRATA_HTRC_PREFILL")!=nullptr){
++        const char* lm=std::getenv("STRATA_PREFILL_LAYER_MAJOR");
++        if(!lm||std::string(lm)!="0"||!std::getenv("STRATA_SELECT_OLD")||
++           !std::getenv("STRATA_PROMPT_ATTN_OLD")||
++           std::getenv("STRATA_SELECT_TWO_PASS")||std::getenv("STRATA_IDX_FP16_CHECK")||
++           std::getenv("STRATA_HTRC_CAPTURE")||std::getenv("STRATA_QSA_DUMP")){
++            err="HTRC requires ordinary prefill and old native score/attention; disable conflicting diagnostics";return false;
++        }
++#ifdef STRATA_WITH_LOOP
++        if(strata::kernels::loop_adapter().loaded()||cyc_!=nullptr){
++            err="HTRC prefill does not support loop/cyclic mode";return false;
++        }
++#endif
++    }
++#endif
+ #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
+ #endif
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++#include "strata_live.hpp"
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -120,6 +121,9 @@
+ #include "strata/prefill/kva.hpp"
+ #include "strata/prefill/kva_floor.hpp"
+ #include "strata/prefill/prefill.hpp"
++#ifdef STRATA_HTRC_PREFILL
++#include "attention_modules.hpp"
++#endif
+ #include "strata/prefill/pf_fused_override.hpp"
+ #include "strata/prefill/own_only_switches.hpp"
+ #include "strata/prefill/gp100_prompt_default.hpp"
+@@ -1455,7 +1459,7 @@
+                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+                  "                       when you give none) and the prompt does not use CPU experts\n"
+-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
++                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
+                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
+                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
+                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
+@@ -3788,6 +3792,16 @@
+ #else
+ int main(int argc, char** argv) {
+ #endif
++#ifdef STRATA_LIVE_SELF_TESTS
++    if (argc==2 && std::string(argv[1])=="--live-test-stream") {
++        extern int strata_stream_test();
++        return strata_stream_test();
++    }
++    if (argc==2 && std::string(argv[1])=="--live-test-grow") {
++        extern int strata_grow_test(int,char**);
++        return strata_grow_test(1,argv);
++    }
++#endif
+     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
+     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
+     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
+@@ -16954,7 +16968,17 @@
+             }
+         }
+         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
++#ifdef STRATA_HTRC_PREFILL
++        // Server requests choose attention explicitly. Process environment
++        // remains a startup-only option for the non-serve CLI.
++        if(std::getenv("STRATA_HTRC_PREFILL")){
++            std::fprintf(stderr,"HTRC serve: unset STRATA_HTRC_PREFILL; select attention per GEN request\n");
++            return 1;
++        }
++        std::printf("READY %lld stop hold holdb attn_prefill_switch attn_modules_v1\n",(long long)o.max_context);
++#else
++        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);
++#endif   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+         std::fflush(stdout);
+         std::string line;
+         int64_t rounds = 0;
+@@ -17674,6 +17698,7 @@
+         };
+         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
+         // so it keeps the conversation it holds
++        bool team_hold=false, team_report=false;
+         auto batch_step = [&]() -> bool {
+             int S = 0;
+             int rows[strata::kernels::kVerifyMaxT] = {};
+@@ -18033,6 +18058,12 @@
+             }
+             strata::core::progress().busy.store(was_busy);
+             report_batch_window(S, A, !batch_on(), w0);
++            if (team_report) {
++                team_report=false;
++                std::printf("BWINDOW %d",A);
++                for(int i=0;i<A;++i) std::printf(" %d",active[i]);
++                std::printf("\n"); std::fflush(stdout);
++            }
+             pc.window(S, A);
+             if (!batch_on() && bt_windows > 0) {
+                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
+@@ -18966,6 +18997,8 @@
+                 if (!pump(false)) return false;
+             return pmtp_settle();
+         };
++        strata_live::Policy runtime{o.max_context};
++        bool live_enabled=false;
+         for (;;) {
+             line_drain_ms = 0.0;
+             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
+@@ -18974,7 +19007,7 @@
+                 pool_topup();
+                 segpool_kick();
+             }
+-            if (batch_on() || (piped && pipe_inflight())) {
++            if (!team_hold && (batch_on() || (piped && pipe_inflight()))) {
+                 if (!try_next_line(line)) {
+                     if (!(piped ? pump(true) : batch_step())) return 1;
+                     continue;
+@@ -19001,6 +19034,76 @@
+             } else if (!next_line(line)) {
+                 break;
+             }
++            if (line=="BTEAM" || line=="BRELEASE") {
++                if (line=="BTEAM" && !team_hold && !batch_on() && !piped && !multi_gpu &&
++                    !o.vision && !o.prompt_cache && !conversations.enabled() && !o.conversation_cache_mib && !o.conversation_spill_mib && bs.size()>=2 && !batch_mtp && !batch_df2) {
++                    team_hold=true;
++                    std::printf("TEAM %zu %lld %lld\n",bs.size(),(long long)o.max_context,(long long)ver.vocab());
++                } else if (line=="BRELEASE" && team_hold) {
++                    team_hold=false;
++                    team_report=batch_on();
++                    std::printf("RELEASED\n");
++                } else std::printf("ERR need idle single GPU plain batch slots without prompt or conversation caches\n");
++                std::fflush(stdout); continue;
++            }
++            if (team_hold && line.rfind("BGEN ",0)!=0 && line!="QUIT") {
++                std::printf("ERR team expects BGEN or BRELEASE\n"); std::fflush(stdout); continue;
++            }
++            if (line=="LIVE" || line.rfind("LIVE ",0)==0) {
++                if (multi_gpu || n_stages!=1 || (o.batch>0 && (o.prompt_cache || batch_on() || piped || batch_mtp || batch_df2)) || o.vision || conversations.enabled() ||
++                    o.conversation_cache_mib!=0 || o.conversation_spill_mib!=0 || !live_imgs.empty()) {
++                    std::printf("ERR LIVE needs single-GPU text, no conversation cache or spill, batch requires idle plain slots and --prompt-cache 0\n");
++                    std::fflush(stdout); continue;
++                }
++                const bool plain=o.suffix_draft==0 && o.lookup_max_t==0 && o.lookup_chain==0;
++                bool hot=false;
++#ifdef STRATA_HTRC_PREFILL
++                hot=o.batch==0 && plain && !use_mtp && !use_df2 && o.spec==2 && !o.prompt_cache &&
++                    !o.kv_resident && !kvg.on && (o.kv=="fp16" || (o.kv=="int8" && !(kv_rot && kv_rot[0]=='1')));
++#endif
++                const strata_live::Caps caps{o.max_context,o.kv,hot,use_mtp,use_df2,
++                    use_df2 && use_mtp && o.draft_auto,
++                    plain && !use_df2 && (!use_mtp || (!mtp.prob() && !spec_cost)),
++                    o.prompt_cache>0, plain && use_mtp && !use_df2 && !mtp.prob() && !spec_cost && S_mtp>=3 && o.pipeline_windows<=1};
++                const int64_t saved=live_ok && !nan_flush ? int64_t(live.size()) : 0;
++                strata_live::Change change{};
++                const auto why=strata_live::plan(runtime,caps,line.substr(4),saved,change);
++                if (!why.empty()) { std::printf("ERR LIVE %s\n",why.c_str()); std::fflush(stdout); continue; }
++                const auto effect=change.effect;
++                if (effect!=strata_live::Effect::preserve) {
++                    std::string replay;
++                    if (effect==strata_live::Effect::replay) {
++                        // GEN 0 reads through n-1. The last ID is a sentinel and is never committed.
++                        replay="GEN 0 prefill=1 ";
++                        for (int32_t t:live) { replay+=std::to_string(t); replay+=','; }
++                        replay+='0';
++                    }
++                    adapt_quiesce();
++                    if (cudaDeviceSynchronize()!=cudaSuccess) { std::printf("ERR LIVE sync failed\n"); return 1; }
++                    live_ok=false; live.clear(); live_imgs.clear(); checks.clear(); tail_ckpt_len=-1;
++                    strata::core::session_zero(ss,g,nullptr,main_cs);
++                    if (cudaStreamSynchronize(main_stream)!=cudaSuccess) { std::printf("ERR LIVE reset failed\n"); return 1; }
++                    if (effect==strata_live::Effect::replay) line.swap(replay);
++                }
++                if (line!="LIVE") live_enabled=true;
++                runtime=change.next;
++                if (effect!=strata_live::Effect::replay) {
++                    std::printf("LIVE ctx=%lld max=%lld kv=%s grow=%d mapped=%lld resident=%lld host_bytes=%llu "
++                        "attention=%s htrc_eligible=%d lambda=%.9g rho=%.9g draft=%s mtp_loaded=%d df2_loaded=%d "
++                        "spec_min_p=%.9g adaptive=%d cache=%s saved=%lld effect=%s\n",
++                        (long long)runtime.ctx,(long long)o.max_context,o.kv.c_str(),int(kvg.on),
++                        (long long)(kvg.on?kvg.cells:0),(long long)o.kv_resident,
++                        (unsigned long long)strata::core::qsa_kv_host_bytes(),runtime.attention.c_str(),int(hot),
++                        runtime.lambda,runtime.rho,runtime.draft.c_str(),int(use_mtp),int(use_df2),runtime.min_p,runtime.adaptive,
++                        runtime.cache.c_str(),(long long)(live_ok&&!nan_flush?live.size():0),
++                        effect==strata_live::Effect::clear?"clear":"preserve");
++                    std::fflush(stdout); continue;
++                }
++                // Keep a single wire response: the existing prefill path emits DONE or ERR.
++            }
++            if (live_enabled && (line.rfind("SAVE ",0)==0 || line.rfind("RESTORE ",0)==0 || line.rfind("GENI ",0)==0)) {
++                std::printf("ERR LIVE snapshots and image requests are disabled\n"); std::fflush(stdout); continue;
++            }
+             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
+             // request's prompt and first token as a GEN 1, then continues it in that slot
+             if (line.rfind("BSTOP ", 0) == 0) {
+@@ -19031,7 +19134,7 @@
+             }
+             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
+                 std::string verr;
+-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
++                if ((!team_hold && batch_on())) verr = "VRAM: not while batch slots are decoding";
+                 else vram_command(line, verr);
+                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
+                 std::fflush(stdout);
+@@ -19404,6 +19507,13 @@
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+             int req_penalty_last_n = 0;
+             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
++#ifdef STRATA_HTRC_PREFILL
++            htrc_modules::Request req_attention;
++            htrc_modules::Plan attention_plan;
++            bool htrc_completed=false;
++#else
++            bool unsupported_attention=false;
++#endif
+             std::string req_bias_text;
+             bool req_bias_present = false;
+             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+@@ -19468,6 +19578,13 @@
+                     if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
+                     const std::string key = tok.substr(0, eq);
+                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
++#ifdef STRATA_HTRC_PREFILL
++                    if(req_attention.consume(key,tok.substr(eq+1))) {}
++                    else
++#else
++                    if(key=="attention"||key.rfind("attn_",0)==0||key.rfind("htrc_",0)==0)unsupported_attention=true;
++                    else
++#endif
+                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
+                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+@@ -19530,6 +19647,22 @@
+                     // unknown keys are skipped: the ids start at the first token without '='
+                 }
+             }
++#ifdef STRATA_HTRC_PREFILL
++            if (live_enabled && !req_attention.preset_set && runtime.attention=="htrc_decode") {
++                req_attention.preset=runtime.attention;
++                req_attention.lambda_set=req_attention.rho_set=true;
++                req_attention.lambda=float(runtime.lambda);
++                req_attention.rho=float(runtime.rho);
++            }
++            std::string attention_error;
++            if(!req_attention.resolve(attention_plan,attention_error)){
++                std::printf("ERR attention: %s\n",attention_error.c_str());std::fflush(stdout);continue;
++            }
++#else
++            if(unsupported_attention){
++                std::printf("ERR attention switching not compiled\n");std::fflush(stdout);continue;
++            }
++#endif
+             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+ #ifdef STRATA_WITH_LOOP
+             if (req_loop_passes_set) {
+@@ -19591,6 +19724,52 @@
+                 continue;
+             }
+             const int64_t n = (int64_t) ids.size();
++#ifdef STRATA_HTRC_PREFILL
++            // Research A/B on one resident model. No cache/slot/snapshot state
++            // from a different attention policy can enter this request.
++            if(req_attention.experimental()){
++                if(attention_plan.decode&&(req_prefill_only||n+max_new>o.max_context)){
++                    std::printf("ERR HTRC decode needs a complete single-session generation within the context\n");
++                    std::fflush(stdout);continue;
++                }
++                if(geni||bgen_rewritten||multi_gpu||n_stages!=1||o.batch>0||
++                   o.prompt_cache!=0||o.conversation_cache_mib!=0||
++                   o.conversation_spill_mib!=0||conversations.enabled()||
++                   use_df2||use_mtp||o.spec!=2||o.suffix_draft!=0||o.lookup_max_t!=0||o.lookup_chain!=0||n<2||(!attention_plan.decode&&n>32769)||(attention_plan.decode&&n>o.max_context)||
++                   (attention_plan.replace&&n-1<=2051)){
++                    std::printf("ERR experimental attention requires single-device uncached text serve, --spec 2 --suffix-draft 0 --lookup-max-t 0, no drafter, within runtime --max-context\n");
++                    std::fflush(stdout);continue;
++                }
++                const char* lm=std::getenv("STRATA_PREFILL_LAYER_MAJOR");
++                if(!attention_plan.decode&&(!lm||std::string(lm)!="0"||!std::getenv("STRATA_SELECT_OLD")||
++                   !std::getenv("STRATA_PROMPT_ATTN_OLD")||
++                   std::getenv("STRATA_SELECT_TWO_PASS")||std::getenv("STRATA_IDX_FP16_CHECK")||
++                   std::getenv("STRATA_HTRC_CAPTURE")||std::getenv("STRATA_QSA_DUMP"))){
++                    std::printf("ERR experimental attention requires ordinary native score/attention prefill settings\n");
++                    std::fflush(stdout);continue;
++                }
++#ifdef STRATA_WITH_LOOP
++                if(req_la.loaded()){
++                    std::printf("ERR experimental attention cannot run with a loaded loop adapter\n");
++                    std::fflush(stdout);continue;
++                }
++#endif
++                req_ckpt=0;req_pin=0;
++            }
++            std::fprintf(stderr,"attention request preset=%s index=%s op=%s lambda=%.9g rho=%.9g\n",
++                         req_attention.name(),attention_plan.selector.c_str(),attention_plan.op.c_str(),
++                         attention_plan.lambda,attention_plan.rho);
++#endif
++            if (live_enabled && !runtime.fits(n,admit_slot>=0 ? admit_max_new : max_new)) {
++                std::printf("ERR LIVE exceeds logical context %lld\n",(long long)runtime.ctx);
++                std::fflush(stdout);continue;
++            }
++            const bool live_propose=draft_on && (!live_enabled || runtime.draft!="off");
++            if (live_enabled) {
++                if (!live_propose && draft_on) req_ckpt=0; // no reuse of a prefix with holes in the drafter
++                if (req_draft.empty() && runtime.draft!="default") req_draft=runtime.draft;
++                if (!req_min_p_set && runtime.min_p>=0) {req_spec_min_p=runtime.min_p;req_min_p_set=true;}
++            }
+             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
+             uint64_t bandit_key = 0;
+             if (use_df2 && o.draft_auto) {
+@@ -20919,6 +21098,9 @@
+                                      "whole prompt through the batched path, none of it through the verify windows\n");
+             }
+             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
++#ifdef STRATA_HTRC_PREFILL
++                if(req_attention.experimental())return false;
++#endif
+                 if (no_short || b - a > req_short_read) return false;
+                 if (sp.embd_rows != nullptr)
+                     for (int64_t i = a; i < b; ++i)
+@@ -21597,7 +21779,19 @@
+                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                 think_before(q));
+ #endif
++#ifdef STRATA_HTRC_PREFILL
++                        if(!attention_plan.decode&&req_attention.experimental()&&(q!=0||r!=n-1||htrc_completed)){
++                            e="HTRC request did not receive a complete cold prefill span";return false;
++                        }
++                        if(attention_plan.decode)run_ok=sp.run(ids.data()+q,r-q,q,e);
++                        else {
++                            htrc_modules::Scope scope(req_attention);
++                            run_ok=sp.run(ids.data()+q,r-q,q,e);
++                        }
++                        if(req_attention.experimental()&&run_ok)htrc_completed=true;
++#else
+                         run_ok = sp.run(ids.data() + q, r - q, q, e);
++#endif
+                     }
+                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
+                         kva_floors.note(ids.data(), sp.kva_floor());
+@@ -21615,7 +21809,7 @@
+                     return v != nullptr && std::atoi(v) != 0;
+                 }();
+                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
+-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
++                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !(!team_hold && batch_on()) ||
+                         !req_imgs.empty() || kvg.on)
+                         return run(q, r);
+                     std::atomic<bool> done{false};
+@@ -21641,7 +21835,7 @@
+                     int64_t windows0 = bt_windows;
+                     const auto tc = Clock::now();
+                     while (!done.load(std::memory_order_acquire)) {
+-                        if (step_ok && batch_on()) {
++                        if (step_ok && (!team_hold && batch_on())) {
+                             step_ok = batch_step();
+                         } else {
+                             std::unique_lock<std::mutex> lk(in_mu);
+@@ -21937,7 +22131,7 @@
+                         bool pump_ok = true;
+                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
+                         while (!done.load(std::memory_order_acquire)) {
+-                            const bool decoding = pump_ok && (batch_on() || pipe_inflight());
++                            const bool decoding = pump_ok && ((!team_hold && batch_on()) || pipe_inflight());
+                             if (decoding) pump_ok = pump(true);
+                             std::unique_lock<std::mutex> lk(in_mu);
+                             if (!decoding)   // nothing to pump: until the read ends or a line comes (both notify)
+@@ -22016,7 +22210,7 @@
+                 const bool pr_on = piped && pr_piece > 0;
+                 auto piece_now = [&]() -> int64_t {
+                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
+-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
++                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), (!team_hold && batch_on()), C,
+                                                                      yield_chunks);
+                 };
+                 // the slots decode through the pipeline for budget_ms, drained before the next read
+@@ -22028,7 +22222,7 @@
+                             in_prompt_read = false; batch_fatal = true; err = "a pipelined batch window failed";
+                             return false;
+                         }
+-                    } while (batch_on() &&
++                    } while ((!team_hold && batch_on()) &&
+                              std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget_ms);
+                     if (!pipe_drain()) {
+                         in_prompt_read = false; batch_fatal = true; err = "a pipelined batch window failed";
+@@ -22051,7 +22245,7 @@
+                     const double since =
+                         pr_have_prev ? std::chrono::duration<double, std::milli>(Clock::now() - pr_prev_end).count()
+                                      : -1.0;
+-                    if (strata::program::piped_read_lead_in(true, batch_on(), since, lead)) {
++                    if (strata::program::piped_read_lead_in(true, (!team_hold && batch_on()), since, lead)) {
+                         const int64_t rows0 = pipe_rows;
+                         const auto tl = Clock::now();
+                         if (!piped_decode(lead, e)) return false;
+@@ -22091,7 +22285,7 @@
+                     // (on the pipelined path a piece's end has the pipeline drained - nothing runs during a piece and
+                     // every decode budget ends in pipe_drain - so the part read can give way there as off the pipeline)
+                     if (pr_on) {   // the pipelined pieces: the slots decode through the pipeline, then it is drained
+-                        if (!batch_on()) {
++                        if (!(!team_hold && batch_on())) {
+                             std::fprintf(stderr, "strata batch: piped read %lld tokens in %.0f ms (to %lld of %lld)\n",
+                                          (long long) piece_tokens, piece_ms, (long long) q, (long long) n);
+                             continue;
+@@ -22107,13 +22301,13 @@
+                                      std::chrono::duration<double, std::milli>(Clock::now() - td).count());
+                         continue;
+                     }
+-                    if (decode_share <= 0.0 || !batch_on()) continue;
++                    if (decode_share <= 0.0 || !(!team_hold && batch_on())) continue;
+                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                     const auto td = Clock::now();
+                     in_prompt_read = true;
+                     do {
+                         if (!batch_step()) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
+-                    } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
++                    } while ((!team_hold && batch_on()) && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
+                     in_prompt_read = false;
+                     ++il_parts;
+                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+@@ -22144,7 +22338,7 @@
+             ver.set_sampling(req_sp);
+             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+-            const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
++            const bool gated_proposal = live_propose && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
+                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
+                                       req_spec_min_p);
+@@ -22349,6 +22543,14 @@
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
+             tr("prompt done (slots refilled)");
++#ifdef STRATA_HTRC_PREFILL
++            if(req_attention.experimental()&&!cancelled&&((!attention_plan.decode&&!htrc_completed)||resume!=0||at!=n-1)){
++                // No decode on partial/incorrect policy state. This exceptional
++                // path follows upstream's fatal prefill error semantics.
++                std::printf("ERR experimental attention prefill was not completed from token zero\n");
++                std::fflush(stdout);return 1;
++            }
++#endif
+             if (il_parts > 0)
+                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+                                      "them\n", (long long) il_parts + 1, il_ms);
+@@ -22367,6 +22569,19 @@
+             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
+             // tokens from merge_at on, the last one's output its first token)
+             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
++#ifdef STRATA_HTRC_PREFILL
++            struct DecodeOwnerScope {
++                strata::core::Verifier* v=nullptr;
++                ~DecodeOwnerScope(){if(v)v->end_htrc_decode();}
++            } htrc_decode_scope;
++            if(attention_plan.decode&&!cancelled){
++                if(merge_T!=0||!ver.begin_htrc_decode(attention_plan.lambda,attention_plan.rho,err)){
++                    std::printf("ERR HTRC decode setup: %s\n",merge_T?"merged first window unsupported":err.c_str());
++                    std::fflush(stdout);continue;
++                }
++                htrc_decode_scope.v=&ver;
++            }
++#endif
+             int64_t p = merge_T > 0 ? merge_at : n - 1;
+             int32_t x = (int32_t) ids[(size_t) p];
+             // (the drafter writes max_t - 1 drafts: 8 rows with --pipeline-windows 2)
+@@ -23381,6 +23596,9 @@
+ #else
+             auto draft_df2 = [&](int) -> bool { return false; };
+ #endif
++            strata_live::Adaptive depth;
++            const bool tune=live_enabled && runtime.adaptive && live_propose;
++            if(tune) depth.setup(S_mtp-1,1);
+             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+ #ifdef STRATA_WITH_LOOP
+             if (req_la.loaded() && !pl_ran && !cancelled &&
+@@ -23426,12 +23644,14 @@
+                     T = proposal.T; from_sfx = proposal.from_sfx;
+                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
+                 } else {
+-                    T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
++                    T = live_propose ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
+                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
+                         strata::spec::WindowRuleIn wr;
+-                        wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
+-                        wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
++                        wr.use_mtp = use_mtp; wr.draft_on = live_propose; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
++                        wr.chain_rows = chain_rows;
++                        if(tune && !first_window) T=1+depth.pick(S_mtp-1);
++                        wr.cap = tune ? T : S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                         T = strata::spec::choose_window(wr);
+                     }
+@@ -23449,7 +23669,7 @@
+                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
+                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
+                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
++                        if (k > 0 && (probabilistic || !live_propose || sbuf[0] == drafts[0])) {
+                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
+                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
+                             const strata::spec::DraftPolicy::Pick pk = probabilistic
+@@ -23466,7 +23686,7 @@
+                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                 T = t;
+                             }
+-                        } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
++                        } else if (k == 0 && dc_learning && live_propose && !probabilistic && !trace_nopick) {
+                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
+                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
+                             const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+@@ -23517,7 +23737,7 @@
+                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
+                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
+                 bool win_forced = false;
+-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
++                if (dc_learning && live_propose && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                 }
+@@ -23865,8 +24085,14 @@
+                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                 }
+ #endif
+-                const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
++                if(tune) {
++                    const int64_t us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
++                    if(depth.started_us) depth.record(a+1,us-depth.started_us);
++                    depth.started_us=us;
++                }
++                const GatedDraftLimit draft_limit(mtp, gated_proposal || tune, S_mtp, p + a + 1,
++                    tune ? std::min<int64_t>(o.max_context,p+a+2+depth.pick(S_mtp-1)) : o.max_context);
++                const bool drafted = !live_propose || eos || produced_n >= cap_now() ||
+                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                                                nullptr, gated_proposal ? &generation : nullptr));
+                 {
+--- /dev/null
++++ b/engine/src/program/strata_live.hpp
+@@ -0,0 +1,152 @@
++#pragma once
++// Single-session controls. The caller owns the device, KV and input loop.
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <sstream>
++#include <string>
++#include <set>
++
++namespace strata_live {
++struct Caps {
++    int64_t limit;
++    std::string kv;
++    bool htrc, mtp, df2, dual, can_pause, keep, tune=false;
++};
++struct Policy {
++    int64_t ctx;
++    std::string attention="native", draft="default", cache="clear";
++    int adaptive=0;
++    double min_p=-1, lambda=1, rho=48;
++    bool fits(int64_t n, int64_t output) const {
++        return ctx >= 8 && n >= 0 && output >= 0 && n <= ctx-8 && output <= ctx-8-n;
++    }
++    bool same_cache(const Policy &b) const {
++        return attention==b.attention && draft==b.draft &&
++            (attention=="native" || (lambda==b.lambda && rho==b.rho));
++    }
++};
++enum class Effect { preserve, clear, replay };
++struct Change {
++    Policy next;
++    Effect effect;
++};
++template<class T> inline bool read_number(const std::string &v,T &n) {
++    auto end=v.data()+v.size();
++    auto r=std::from_chars(v.data(),end,n);
++    return r.ec==std::errc{} && r.ptr==end && std::isfinite(double(n));
++}
++inline std::string plan(const Policy &old,const Caps &caps,const std::string &args,
++                        int64_t tokens, Change &out) {
++    Policy p=old;
++    std::set<std::string> seen;
++    bool clear=false,replay=false;
++    std::istringstream input(args);
++    for (std::string item;input>>item;) {
++        auto at=item.find('=');
++        if (at==std::string::npos || at==0 || at+1==item.size()) return "expected key=value";
++        auto k=item.substr(0,at),v=item.substr(at+1);
++        if (!seen.insert(k).second) return "duplicate option "+k;
++        if (k=="adaptive") {
++            if (!read_number(v,p.adaptive) || (p.adaptive!=0 && p.adaptive!=1)) return "adaptive needs 0 or 1";
++        } else if (k=="ctx") {
++            if (!read_number(v,p.ctx) || p.ctx<16 || p.ctx>caps.limit) return "ctx outside allocated window";
++        } else if (k=="kv") {
++            if (v!=caps.kv) return "physical KV format fixed at startup";
++        } else if (k=="attention") {
++            if (v!="native" && v!="htrc_decode") return "expected native or htrc_decode";
++            p.attention=v;
++        } else if (k=="lambda") {
++            if (!read_number(v,p.lambda) || p.lambda<=0 || p.lambda>1) return "lambda outside (0,1]";
++        } else if (k=="rho") {
++            if (!read_number(v,p.rho) || p.rho<0 || p.rho>1e6) return "invalid rho";
++        } else if (k=="draft") {
++            if (v!="default" && v!="off" && v!="mtp" && v!="dflash2" && v!="learn") return "invalid draft";
++            p.draft=v;
++        } else if (k=="spec_min_p") {
++            if (v=="default") p.min_p=-1;
++            else if (!read_number(v,p.min_p) || p.min_p<0 || p.min_p>1) return "invalid spec_min_p";
++        } else if (k=="cache") {
++            if (v!="clear" && v!="recompute") return "invalid cache policy";
++            p.cache=v;
++        } else if (k=="now" && v=="clear") clear=true;
++        else if (k=="now" && v=="recompute") replay=true;
++        else return "unsupported option "+k;
++    }
++    if (p.attention!="native" && !caps.htrc) return "HTRC needs resident plain INT8/FP16, spec 2, no drafter or prompt cache";
++    if (p.draft=="off" && !caps.can_pause) return "draft pause requires serial plain MTP or no drafter";
++    if (p.draft=="mtp" && (!caps.mtp || (caps.df2 && !caps.dual))) return "MTP unavailable";
++    if (p.draft=="dflash2" && !caps.df2) return "DFlash2 not loaded";
++    if (p.draft=="learn" && !caps.dual) return "learn requires both drafters and --draft auto";
++    if (p.min_p>=0 && !caps.mtp) return "spec_min_p needs enabled MTP";
++    if(p.adaptive && (!caps.tune || p.draft=="off")) return "adaptive needs plain MTP with at least two drafts";
++    const bool invalidate=!p.same_cache(old) || tokens>p.ctx-9;
++    Effect e=Effect::preserve;
++    if (clear) e=Effect::clear;
++    else if (replay || (invalidate && p.cache=="recompute" && tokens>0)) {
++        if (!caps.keep || tokens<1 || p.attention!="native" || p.draft=="off")
++            return "recompute needs a saved native text prefix and enabled prompt cache";
++        if (!p.fits(tokens+1,0)) return "prefix too long for recompute";
++        e=Effect::replay;
++    } else if (invalidate) e=Effect::clear;
++    out={p,e};
++    return {};
++}
++} // namespace strata_live
++#include <array>
++#include <algorithm>
++namespace strata_live {
++// Per request. Probe supported depths in short blocks, then use the best
++// measured emitted tokens per wall-clock time (draft + verify + retry).
++struct Adaptive {
++    struct arm { int depth=0, n=0; int64_t tokens=0, us=0; };
++    std::array<arm, 4> arms{};
++    int n_arms=0, active=0, incumbent=0, samples=0, completed=0;
++    int64_t started_us=0;
++
++    void setup(int cap, int minimum) {
++        for (int d : {1,2,4,cap}) {
++            d=std::clamp(d,minimum,cap);
++            bool duplicate=false;
++            for (int j=0;j<n_arms;j++) duplicate |= arms[j].depth==d;
++            if (!duplicate) arms[n_arms++].depth=d;
++        }
++        for (int j=0;j<n_arms;j++) if (arms[j].depth==std::clamp(4,minimum,cap)) active=j;
++        incumbent=active;
++    }
++    int pick(int available) const {
++        return n_arms>1 ? std::min(available,arms[active].depth) : available;
++    }
++    bool record(int tokens, int64_t us) {
++        if (!started_us || tokens<1 || us<1 || n_arms<2) return false;
++        started_us=0;
++        ++completed;
++        auto & a=arms[active];
++        a.n++; a.tokens+=tokens; a.us+=us;
++        if (++samples<4) return false;
++        samples=0;
++        int next=-1;
++        if (completed>=48) {
++            // Re-probe after a topic shift or context growth. Old rates
++            // must not dominate a new segment of a long answer.
++            for (int j=0;j<n_arms;j++) arms[j]={arms[j].depth};
++            completed=0;
++            next=incumbent;
++        } else {
++            for (int j=0;j<n_arms;j++) if (arms[j].n==0) {next=j; break;}
++            if (next<0) {
++                next=incumbent;
++                for (int j=0;j<n_arms;j++) {
++                    const auto & b=arms[j]; const auto & cur=arms[next];
++                    if (double(b.tokens)*cur.us > 1.03*double(cur.tokens)*b.us) next=j;
++                }
++                incumbent=next;
++            }
++        }
++        const bool changed=next!=active;
++        active=next;
++        return changed;
++    }
++};
++
++}
+--- /dev/null
++++ b/engine/src/program/strata_live_test.cpp
+@@ -0,0 +1,42 @@
++#include "strata_live.hpp"
++#include <cassert>
++#include <iostream>
++using namespace strata_live;
++int main() {
++    Caps c{8192,"int8",false,true,false,false,true,true};
++    Policy p{8192};
++    Change b{};
++    int tests=0;
++    auto ok=[&](const char *s, Effect e) {
++        assert(plan(p,c,s,1024,b).empty()); assert(b.effect==e); ++tests;
++    };
++    auto no=[&](const char *s) {
++        auto prev=b.next;
++        assert(!plan(p,c,s,1024,b).empty());
++        assert(b.next.same_cache(prev) && b.next.ctx==prev.ctx); ++tests;
++    };
++    ok("ctx=2048 spec_min_p=0.25",Effect::preserve);
++    assert(b.next.fits(2039,1) && !b.next.fits(2040,1) && !b.next.fits(10,INT64_MAX));
++    ok("cache=recompute draft=mtp",Effect::replay);
++    ok("now=clear",Effect::clear);
++    ok("ctx=1024",Effect::clear);
++    ok("draft=off",Effect::clear);
++    ok("now=recompute",Effect::replay);
++    for(auto k:{"kv=q4_0","ctx=0","ctx=32768","ctx=1024 cache=recompute","ctx=256x","ctx=200 ctx=300",
++               "draft=learn","draft=dflash2","cache=keep","attention=htrc_decode","rho=nan","lambda=0",
++               "spec_min_p=inf","draft=off cache=recompute","draft=auto","unknown=1","ctx=18446744073709551616"}) no(k);
++    no("adaptive=1"); c.tune=true; ok("adaptive=1",Effect::preserve);
++    no("adaptive=1 draft=off"); no("adaptive=2"); c.tune=false;
++    Adaptive d; d.setup(7,1);
++    for(int i=0;i<48;i++){d.started_us=1;d.record(2,d.pick(7)==2?10:100);if(i>=15) assert(d.pick(7)==2);}
++    assert(d.completed==0);
++    c.df2=c.dual=true; c.can_pause=false;
++    ok("draft=dflash2",Effect::clear); ok("draft=learn",Effect::clear); no("draft=off");
++    c={8192,"int8",true,false,false,false,true,false};
++    ok("attention=htrc_decode lambda=0.1 rho=48",Effect::clear);
++    p=b.next;
++    ok("rho=12",Effect::clear);
++    ok("attention=native",Effect::clear);
++    no("draft=mtp"); no("now=recompute");
++    std::cout<<"LIVE PASS "<<tests<<" cases\n";
++}
