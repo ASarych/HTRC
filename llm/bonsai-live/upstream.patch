@@ -1,0 +1,4117 @@
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1410,6 +1410,12 @@
+     return pimpl->samplers[seq_id].get();
+ }
+ 
++void common_init_result::swap_idle_context(llama_context_ptr & replacement, const common_params & params) {
++    GGML_ASSERT(replacement && llama_get_model(replacement.get()) == model());
++    pimpl->threadpools.init(replacement.get(), params);
++    pimpl->context.swap(replacement);
++}
++
+ void common_init_result::reset_samplers() {
+     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
+         llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
+@@ -1835,7 +1841,10 @@
+ }
+ 
+ void common_threadpools::init(llama_context * ctx, const common_params & params) {
+-    GGML_ASSERT(!threadpool);
++    if (threadpool) {
++        llama_attach_threadpool(ctx, threadpool, threadpool_batch);
++        return;
++    }
+     GGML_ASSERT(!threadpool_batch);
+ 
+     COM_INF("llama threadpool init, n_threads = %d\n", (int) params.cpuparams.n_threads);
+--- a/common/common.h
++++ b/common/common.h
+@@ -1032,6 +1032,7 @@
+ 
+     common_sampler * sampler(llama_seq_id seq_id);
+     void reset_samplers();
++    void swap_idle_context(llama_context_ptr & replacement, const common_params & params);
+ 
+     std::vector<llama_adapter_lora_ptr> & lora();
+ 
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2696,8 +2696,11 @@
+             return false;
+         }
+ 
+-        // the loop's step count: it stops once min(n_max, LAB_SPEC_DRAFT_N_MAX) tokens are drafted (at least one)
+-        const int32_t n_draft = std::max(1, std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max)));
++        // Apply the request-local cap before computation, not only when
++        // truncating results. A one-token budget takes the ordinary path.
++        const int32_t cap_global = std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max));
++        const int32_t cap = dp.n_max > 0 ? std::min(cap_global, dp.n_max) : cap_global;
++        const int32_t n_draft = std::max(1, cap);
+         const int32_t n_catch = d.pending ? d.n_valid : 0;
+         const int32_t n_rows  = n_catch + n_draft;
+         if (n_draft < 2 || n_rows > (int32_t) std::min(llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft))) {
+@@ -3147,6 +3150,7 @@
+         }
+ 
+         if (chain_mode && draft_chain(dparams)) {
++            if (std::getenv("BONSAI_LIVE_TRACE")) SPC_INF("%s", "live chained draft executed\n");
+             last_draft_chained = true;
+             auto & dp = dparams[0];
+             if (dp.result->size() < (size_t) params.n_min) {
+@@ -4684,6 +4688,16 @@
+     }
+ }
+ 
++bool common_mtp_live_chain(common_speculative * spec, bool enabled, float normal_p_min) {
++    if (!spec || spec->impls.size() != 1 || spec->impls.front()->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) return false;
++    auto & mtp = static_cast<common_speculative_impl_draft_mtp &>(*spec->impls.front());
++    if (enabled && (mtp.is_mem_shared || mtp.chain_heads || mtp.n_seq != 1 ||
++                    !llama_mtp_chain_support(mtp.params.ctx_dft))) return false;
++    mtp.chain_mode = enabled;
++    mtp.params.p_min = enabled ? 0.0f : normal_p_min;
++    return true;
++}
++
+ std::vector<enum common_speculative_type> common_speculative_get_types(const common_speculative * spec) {
+     std::vector<enum common_speculative_type> types;
+     if (spec != nullptr) {
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -115,6 +115,7 @@
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
+ // types of the implementations that were actually initialized, in priority order
++bool common_mtp_live_chain(common_speculative * spec, bool enabled, float normal_p_min);
+ std::vector<enum common_speculative_type> common_speculative_get_types(const common_speculative * spec);
+ 
+ // TEST/DEBUG ONLY: directly stage target-tap context rows for the dspark
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9080,7 +9080,9 @@
+             memset(VKQ32, 0, DV*sizeof(float));
+         }
+ 
+-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
++        const bool prefix = mask && mask->type == GGML_TYPE_I32;
++        const int32_t cutoff = prefix ? ((const int32_t *)mask->data)[iq1] : 0;
++        const ggml_fp16_t * mp = mask && !prefix ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+ 
+         // k indices
+         const int ik3 = iq3 / rk3;
+@@ -9098,7 +9100,7 @@
+         // ref: https://arxiv.org/pdf/2112.05682.pdf
+ 
+         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+-            const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
++            const float mv = prefix && ic >= cutoff ? -INFINITY : (mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f);
+             if (mv == -INFINITY) {
+                 continue;
+             }
+@@ -9784,7 +9786,7 @@
+     const int nth = params->nth;
+ 
+     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
+-    const bool use_ref = params->use_ref;
++    const bool use_ref = params->use_ref || (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32);
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+     const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+--- /dev/null
++++ b/ggml/src/ggml-cuda/elastic-kv-policy.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++
++namespace ggml_elastic_kv {
++
++constexpr uint32_t clean = std::numeric_limits<uint32_t>::max();
++
++struct dirty_journal {
++    uint64_t identity = 0;
++    uint64_t revision = 0;
++    uint32_t dirty[64] = {};
++
++    void note(uint32_t row) {
++        dirty[++revision % 64] = row;
++    }
++
++    uint32_t changes(uint64_t & old_identity, uint64_t & old_revision) const {
++        uint32_t low = 0;
++        if (old_identity == identity && old_revision <= revision && revision - old_revision <= 64) {
++            low = clean;
++            for (uint64_t i = old_revision; i < revision; ++i) {
++                low = std::min(low, dirty[(i + 1) % 64]);
++            }
++        }
++        old_identity = identity;
++        old_revision = revision;
++        return low;
++    }
++};
++
++inline uint32_t first_changed_page(uint32_t old_count, uint32_t new_count, uint32_t changed,
++                                   uint32_t page_size) {
++    uint32_t start = std::min(changed, new_count);
++    if (old_count != new_count) {
++        start = std::min(start, std::min(old_count, new_count));
++    }
++    return start == new_count ? (new_count + page_size - 1) / page_size : start / page_size;
++}
++
++} // namespace ggml_elastic_kv
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1096,7 +1096,7 @@
+     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
+     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
+ 
+-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
++    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || (mask->type == GGML_TYPE_I32 && !use_sparse));
+ 
+     ggml_cuda_pool & pool = ctx.pool();
+     cudaStream_t main_stream = ctx.stream();
+@@ -1211,7 +1211,7 @@
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths.
+-    const bool scan_mask = !use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
++    const bool scan_mask = !use_sparse && mask && mask->type == GGML_TYPE_F16 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);
+         const int64_t s33 = mask->nb[3] / sizeof(half2);
+@@ -1361,7 +1361,7 @@
+         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
+         nb21, nb22, nb23,
+         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
++        mask ? (mask->type == GGML_TYPE_I32 ? -1 : int32_t(mask->nb[1])) : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+     );
+     CUDA_CHECK(cudaGetLastError());
+ 
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-htrc.cuh
+@@ -0,0 +1,1815 @@
++#pragma once
++
++#include "common.cuh"
++#include "elastic-kv-policy.h"
++#include "ggml-common.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <type_traits>
++#include <unordered_map>
++
++// Global dirty flag defined in fattn.cu and consumed in ggml-cuda.cu so one eager
++// decode step rebuilds HTRC page bounds after prefill before CUDA graph capture.
++std::atomic<bool> & ggml_cuda_htrc_dirty_flag();
++bool ggml_cuda_elastic_changes(const ggml_tensor * k, uint64_t & identity, uint64_t & revision, uint32_t & first_row);
++
++namespace ggml_htrc {
++
++static constexpr int kHtrcSplits    = 64;
++static constexpr int kMacroFactor   = 16;  // 16 leaf pages per macro-page (512 tok @ page=32)
++static constexpr int kMaxMacroK     = 256; // max 4096 candidate leaf pages in 2-level mode
++
++__device__ __forceinline__ float htrc_warp_sum(float v) {
++#pragma unroll
++    for (int off = 16; off >= 1; off >>= 1) {
++        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++    }
++    return v;
++}
++
++__device__ __forceinline__ float htrc_warp_max(float v) {
++#pragma unroll
++    for (int off = 16; off >= 1; off >>= 1) {
++        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
++    }
++    return v;
++}
++
++template <ggml_type TYPE_KV>
++__device__ __forceinline__ float htrc_load_kv_elem(const char * __restrict__ row_ptr, int b, int lane) {
++    if constexpr (TYPE_KV == GGML_TYPE_Q8_0) {
++        const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row_ptr) + b;
++        return __half2float(blk->d) * static_cast<float>(blk->qs[lane]);
++    } else if constexpr (TYPE_KV == GGML_TYPE_Q4_0) {
++        const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(row_ptr) + b;
++        const uint8_t packed = blk->qs[lane & 15];
++        const int q = (lane < 16) ? (static_cast<int>(packed & 0x0Fu) - 8) : (static_cast<int>(packed >> 4) - 8);
++        return __half2float(blk->d) * static_cast<float>(q);
++    } else {
++        const half * hrow = reinterpret_cast<const half *>(row_ptr);
++        return __half2float(hrow[b * 32 + lane]);
++    }
++}
++
++// Coalesced even-pair loader (l0 in {0, 2, ..., 30}) returning half2 for shared-KV staging.
++template <ggml_type TYPE_KV>
++__device__ __forceinline__ half2 htrc_load_kv_pair(const char * __restrict__ row_ptr, int b, int l0) {
++    if constexpr (TYPE_KV == GGML_TYPE_Q8_0) {
++        const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(row_ptr) + b;
++        const float d = __half2float(blk->d);
++        return __floats2half2_rn(d * static_cast<float>(blk->qs[l0]),
++                                 d * static_cast<float>(blk->qs[l0 + 1]));
++    } else if constexpr (TYPE_KV == GGML_TYPE_Q4_0) {
++        const block_q4_0 * blk = reinterpret_cast<const block_q4_0 *>(row_ptr) + b;
++        const float d = __half2float(blk->d);
++        if (l0 < 16) {
++            const int q0 = static_cast<int>(blk->qs[l0]     & 0x0Fu) - 8;
++            const int q1 = static_cast<int>(blk->qs[l0 + 1] & 0x0Fu) - 8;
++            return __floats2half2_rn(d * static_cast<float>(q0), d * static_cast<float>(q1));
++        } else {
++            const int q0 = static_cast<int>(blk->qs[l0 - 16] >> 4) - 8;
++            const int q1 = static_cast<int>(blk->qs[l0 - 15] >> 4) - 8;
++            return __floats2half2_rn(d * static_cast<float>(q0), d * static_cast<float>(q1));
++        }
++    } else {
++        const half2 * h2 = reinterpret_cast<const half2 *>(row_ptr);
++        return h2[b * 16 + (l0 >> 1)];
++    }
++}
++
++// Kernel 0a: Build FP16 leaf (k_min, k_max) bounding boxes + page_valid for all pages of K.
++// Grid: (n_kv, n_pages), Block: D threads (128 or 256).
++template <int D, ggml_type TYPE_K>
++__global__ void __launch_bounds__(D) k_ggml_htrc_build_all(
++        const char * __restrict__ K_ptr,
++        const half * __restrict__ mask_h,
++        int kv_len,
++        int64_t nb11,
++        int64_t nb12,
++        int n_kv,
++        int page_size,
++        int max_pages,
++        int first_page,
++        half * __restrict__ d_kmin,
++        half * __restrict__ d_kmax,
++        uint8_t * __restrict__ d_pvalid) {
++    const int kh = blockIdx.x;
++    const int pg = first_page + blockIdx.y;
++    const int d  = threadIdx.x;
++    if (kh >= n_kv || pg >= max_pages) return;
++
++    const int b    = d >> 5;
++    const int lane = d & 31;
++    const int t0   = pg * page_size;
++    const int t1   = min(t0 + page_size, kv_len);
++
++    float mn =  1e30f;
++    float mx = -1e30f;
++    bool any = false;
++    const char * k_head = K_ptr + static_cast<size_t>(kh) * nb12;
++    for (int t = t0; t < t1; ++t) {
++        if (mask_h && __half2float(mask_h[t]) < -1e4f) continue;
++        any = true;
++        const float val = htrc_load_kv_elem<TYPE_K>(k_head + static_cast<size_t>(t) * nb11, b, lane);
++        mn = fminf(mn, val);
++        mx = fmaxf(mx, val);
++    }
++
++    const size_t idx = (static_cast<size_t>(pg) * n_kv + kh) * D + d;
++    d_kmin[idx] = __float2half_rn(any ? mn : 0.0f);
++    d_kmax[idx] = __float2half_rn(any ? mx : 0.0f);
++    if (d == 0 && kh == 0) {
++        d_pvalid[pg] = any ? 1 : 0;
++    }
++}
++
++// Kernel 0b: Build Level-1 macro-page bounding boxes (16 leaf pages per macro-page).
++// Grid: (n_kv, n_macro), Block: D threads.
++template <int D>
++__global__ void __launch_bounds__(D) k_ggml_htrc_build_macro_all(
++        int n_kv,
++        int n_pages,
++        int n_macro,
++        int first_macro,
++        const half * __restrict__ d_kmin,
++        const half * __restrict__ d_kmax,
++        const uint8_t * __restrict__ d_pvalid,
++        half * __restrict__ d_mkmin,
++        half * __restrict__ d_mkmax,
++        uint8_t * __restrict__ d_mvalid) {
++    const int kh = blockIdx.x;
++    const int mp = first_macro + blockIdx.y;
++    const int d  = threadIdx.x;
++    if (kh >= n_kv || mp >= n_macro) return;
++
++    const int p0 = mp * kMacroFactor;
++    const int p1 = min(p0 + kMacroFactor, n_pages);
++    float mn =  1e30f;
++    float mx = -1e30f;
++    bool any = false;
++    for (int pg = p0; pg < p1; ++pg) {
++        if (!d_pvalid[pg]) continue;
++        any = true;
++        const size_t idx = (static_cast<size_t>(pg) * n_kv + kh) * D + d;
++        mn = fminf(mn, __half2float(d_kmin[idx]));
++        mx = fmaxf(mx, __half2float(d_kmax[idx]));
++    }
++    const size_t midx = (static_cast<size_t>(mp) * n_kv + kh) * D + d;
++    d_mkmin[midx] = __float2half_rn(any ? mn : 0.0f);
++    d_mkmax[midx] = __float2half_rn(any ? mx : 0.0f);
++    if (d == 0 && kh == 0) {
++        d_mvalid[mp] = any ? 1 : 0;
++    }
++}
++
++// Kernel 1a: Find highest valid page index from mask (CUDA-Graph safe, O(n_pages) instead of O(kv_len)).
++__global__ void __launch_bounds__(256) k_ggml_htrc_find_last_valid(
++        const half * __restrict__ mask_h,
++        int kv_len,
++        int page_size,
++        int max_pages,
++        int32_t * __restrict__ d_last_valid_page) {
++    const int tid = threadIdx.x;
++    int best_pg = 0;
++    if (!mask_h) {
++        best_pg = max_pages - 1;
++    } else {
++        // Check first token of each page (32x-64x fewer memory loads than scanning every token).
++        for (int pg = tid; pg < max_pages; pg += 256) {
++            const int t0 = pg * page_size;
++            if (t0 < kv_len && __half2float(mask_h[t0]) > -1e4f) {
++                best_pg = pg;
++            }
++        }
++    }
++    __shared__ int sh[8];
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++#pragma unroll
++    for (int off = 16; off >= 1; off >>= 1) {
++        best_pg = max(best_pg, __shfl_xor_sync(0xFFFFFFFFu, best_pg, off));
++    }
++    if (lane == 0) sh[warp] = best_pg;
++    __syncthreads();
++    if (tid == 0) {
++        int m = sh[0];
++        for (int w = 1; w < 8; ++w) m = max(m, sh[w]);
++        if (m >= max_pages) m = max_pages - 1;
++        d_last_valid_page[0] = m;
++    }
++}
++
++// Kernel 1b: Update last 2 valid leaf pages on every decode step (CUDA-Graph safe).
++template <int D, ggml_type TYPE_K>
++__global__ void __launch_bounds__(D) k_ggml_htrc_update_tail(
++        const char * __restrict__ K_ptr,
++        const half * __restrict__ mask_h,
++        int kv_len,
++        int64_t nb11,
++        int64_t nb12,
++        int n_kv,
++        int page_size,
++        int max_pages,
++        const int32_t * __restrict__ d_last_valid_page,
++        half * __restrict__ d_kmin,
++        half * __restrict__ d_kmax,
++        uint8_t * __restrict__ d_pvalid) {
++    const int kh = blockIdx.x;
++    const int pg = d_last_valid_page[0] - static_cast<int>(blockIdx.y);
++    const int d  = threadIdx.x;
++    if (kh >= n_kv || pg < 0 || pg >= max_pages) return;
++
++    const int b    = d >> 5;
++    const int lane = d & 31;
++    const int t0   = pg * page_size;
++    const int t1   = min(t0 + page_size, kv_len);
++
++    float mn =  1e30f;
++    float mx = -1e30f;
++    bool any = false;
++    const char * k_head = K_ptr + static_cast<size_t>(kh) * nb12;
++    for (int t = t0; t < t1; ++t) {
++        if (mask_h && __half2float(mask_h[t]) < -1e4f) continue;
++        any = true;
++        const float val = htrc_load_kv_elem<TYPE_K>(k_head + static_cast<size_t>(t) * nb11, b, lane);
++        mn = fminf(mn, val);
++        mx = fmaxf(mx, val);
++    }
++
++    const size_t idx = (static_cast<size_t>(pg) * n_kv + kh) * D + d;
++    if (any) {
++        d_kmin[idx] = __float2half_rn(mn);
++        d_kmax[idx] = __float2half_rn(mx);
++    }
++    if (d == 0 && kh == 0) {
++        d_pvalid[pg] = any ? 1 : 0;
++    }
++}
++
++// Kernel 1c: Update last 2 macro-pages after tail leaf update (CUDA-Graph safe).
++template <int D>
++__global__ void __launch_bounds__(D) k_ggml_htrc_update_tail_macro(
++        int n_kv,
++        int n_pages,
++        int n_macro,
++        const int32_t * __restrict__ d_last_valid_page,
++        const half * __restrict__ d_kmin,
++        const half * __restrict__ d_kmax,
++        const uint8_t * __restrict__ d_pvalid,
++        half * __restrict__ d_mkmin,
++        half * __restrict__ d_mkmax,
++        uint8_t * __restrict__ d_mvalid) {
++    const int kh = blockIdx.x;
++    const int mp = (d_last_valid_page[0] / kMacroFactor) - static_cast<int>(blockIdx.y);
++    const int d  = threadIdx.x;
++    if (kh >= n_kv || mp < 0 || mp >= n_macro) return;
++
++    const int p0 = mp * kMacroFactor;
++    const int p1 = min(p0 + kMacroFactor, n_pages);
++    float mn =  1e30f;
++    float mx = -1e30f;
++    bool any = false;
++    for (int pg = p0; pg < p1; ++pg) {
++        if (!d_pvalid[pg]) continue;
++        any = true;
++        const size_t idx = (static_cast<size_t>(pg) * n_kv + kh) * D + d;
++        mn = fminf(mn, __half2float(d_kmin[idx]));
++        mx = fmaxf(mx, __half2float(d_kmax[idx]));
++    }
++    const size_t midx = (static_cast<size_t>(mp) * n_kv + kh) * D + d;
++    if (any) {
++        d_mkmin[midx] = __float2half_rn(mn);
++        d_mkmax[midx] = __float2half_rn(mx);
++    }
++    if (d == 0 && kh == 0) {
++        d_mvalid[mp] = any ? 1 : 0;
++    }
++}
++
++// ==================== 1-LEVEL SCORER + TOPK (with half2 + neighbor dilation) ====================
++
++template <int D, int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_score_pages_1lvl(
++        const char * __restrict__ Q_ptr,
++        int64_t nb02,
++        float scale,
++        float lambda_r,
++        int n_kv,
++        int max_pages,
++        int sink_pages,
++        int mid_pages,
++        int recent_pages,
++        const int32_t * __restrict__ d_last_valid_page,
++        const half * __restrict__ d_kmin,
++        const half * __restrict__ d_kmax,
++        const uint8_t * __restrict__ d_pvalid,
++        float * __restrict__ d_scores) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    const int first_mid   = sink_pages;
++    const int last_mid    = total_pages - recent_pages;
++    if (last_mid - first_mid <= mid_pages) return;
++
++    const int tid      = threadIdx.x;
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int w_global = blockIdx.y * 8 + warp;
++    const int w_stride = gridDim.y * 8;
++
++    constexpr int N_H2 = D / 64;
++    float q0[GQA][N_H2], q1[GQA][N_H2];
++    const int h0 = kh * GQA;
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        const float * qh = reinterpret_cast<const float *>(Q_ptr + static_cast<size_t>(h0 + r) * nb02);
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const int d = (j * 32 + lane) * 2;
++            q0[r][j] = qh[d];
++            q1[r][j] = qh[d + 1];
++        }
++    }
++
++    for (int pg = first_mid + w_global; pg < last_mid; pg += w_stride) {
++        if (!d_pvalid[pg]) {
++            if (lane == 0) {
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) {
++                    d_scores[(static_cast<size_t>(kh) * GQA + r) * max_pages + pg] = -1e30f;
++                }
++            }
++            continue;
++        }
++        const size_t base2 = (static_cast<size_t>(pg) * n_kv + kh) * (D / 2);
++        const half2 * kmin2 = reinterpret_cast<const half2 *>(d_kmin) + base2;
++        const half2 * kmax2 = reinterpret_cast<const half2 *>(d_kmax) + base2;
++
++        float acc[GQA];
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) acc[r] = 0.0f;
++
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const float2 mn = __half22float2(kmin2[j * 32 + lane]);
++            const float2 mx = __half22float2(kmax2[j * 32 + lane]);
++            const float mid0 = 0.5f * (mn.x + mx.x);
++            const float rad0 = 0.5f * (mx.x - mn.x) * lambda_r;
++            const float mid1 = 0.5f * (mn.y + mx.y);
++            const float rad1 = 0.5f * (mx.y - mn.y) * lambda_r;
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                const float v0 = q0[r][j];
++                const float v1 = q1[r][j];
++                acc[r] = fmaf(v0, mid0, fmaf(fabsf(v0), rad0, acc[r]));
++                acc[r] = fmaf(v1, mid1, fmaf(fabsf(v1), rad1, acc[r]));
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            const float s = htrc_warp_sum(acc[r]) * scale;
++            if (lane == 0) {
++                d_scores[(static_cast<size_t>(kh) * GQA + r) * max_pages + pg] = s;
++            }
++        }
++    }
++}
++
++template <int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_topk_pages_1lvl(
++        int n_kv,
++        int max_pages,
++        int max_sel,
++        int sink_pages,
++        int mid_pages,
++        int recent_pages,
++        float halo_margin,
++        const int32_t * __restrict__ d_last_valid_page,
++        const uint8_t * __restrict__ d_pvalid,
++        const float * __restrict__ d_scores,
++        int32_t * __restrict__ d_sel_pages,
++        int32_t * __restrict__ d_n_sel) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    int32_t * out_pages = d_sel_pages + static_cast<size_t>(kh) * max_sel;
++
++    if (total_pages <= sink_pages + mid_pages + recent_pages) {
++        const int lim = min(total_pages, max_sel);
++        for (int p = tid; p < lim; p += 256) out_pages[p] = p;
++        if (tid == 0) d_n_sel[kh] = lim;
++        return;
++    }
++
++    const int first_mid = sink_pages;
++    const int last_mid  = total_pages - recent_pages;
++    const int n_mid     = last_mid - first_mid;
++
++    __shared__ int   hist[2048];
++    __shared__ float sh_c[kMaxMacroK * kMacroFactor]; // 4096 floats = 16 KB (covers up to 256K @ page=64!)
++    __shared__ float wmax[GQA][8];
++    __shared__ float hmax[GQA];
++    __shared__ int   cut_b;
++    __shared__ int   out_cnt;
++
++    for (int i = tid; i < 2048; i += 256) hist[i] = 0;
++
++    float lm[GQA];
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) lm[r] = -1e30f;
++
++    for (int p = first_mid + tid; p < last_mid; p += 256) {
++        if (!d_pvalid[p]) continue;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            const float s = d_scores[(static_cast<size_t>(kh) * GQA + r) * max_pages + p];
++            lm[r] = fmaxf(lm[r], s);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        lm[r] = htrc_warp_max(lm[r]);
++        if (lane == 0) wmax[r][warp] = lm[r];
++    }
++    __syncthreads();
++    if (tid < GQA) {
++        float bm = wmax[tid][0];
++        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, wmax[tid][w]);
++        hmax[tid] = bm;
++    }
++    __syncthreads();
++
++    const bool use_sh = (n_mid <= kMaxMacroK * kMacroFactor);
++    if (use_sh) {
++        for (int i = tid; i < n_mid; i += 256) {
++            const int p = first_mid + i;
++            if (!d_pvalid[p]) {
++                sh_c[i] = -1e30f;
++                continue;
++            }
++            float c = -1e30f;
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                c = fmaxf(c, d_scores[(static_cast<size_t>(kh) * GQA + r) * max_pages + p] - hmax[r]);
++            }
++            sh_c[i] = c;
++        }
++        __syncthreads();
++    }
++
++    auto norm_c_global = [&](int p) -> float {
++        if (!d_pvalid[p]) return -1e30f;
++        float c = -1e30f;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            c = fmaxf(c, d_scores[(static_cast<size_t>(kh) * GQA + r) * max_pages + p] - hmax[r]);
++        }
++        return c;
++    };
++
++    auto bin_of = [&](int p) -> int {
++        float c;
++        if (use_sh) {
++            const int i = p - first_mid;
++            c = sh_c[i];
++            if (halo_margin >= 0.0f) {
++                if (i > 0)         c = fmaxf(c, sh_c[i - 1] - halo_margin);
++                if (i + 1 < n_mid) c = fmaxf(c, sh_c[i + 1] - halo_margin);
++            }
++        } else {
++            c = norm_c_global(p);
++            if (halo_margin >= 0.0f) {
++                if (p > first_mid)    c = fmaxf(c, norm_c_global(p - 1) - halo_margin);
++                if (p + 1 < last_mid) c = fmaxf(c, norm_c_global(p + 1) - halo_margin);
++            }
++        }
++        if (c <= -24.0f) return 0;
++        int b = static_cast<int>((c + 24.0f) * (2046.0f / 24.0f)) + 1;
++        return max(1, min(2047, b));
++    };
++
++    for (int p = first_mid + tid; p < last_mid; p += 256) {
++        if (!d_pvalid[p]) continue;
++        atomicAdd(&hist[bin_of(p)], 1);
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        int cum = 0;
++        int cb = 0;
++        for (int b = 2047; b >= 0; --b) {
++            cum += hist[b];
++            if (cum >= mid_pages) { cb = b; break; }
++        }
++        cut_b = cb;
++        out_cnt = sink_pages;
++    }
++    __syncthreads();
++
++    const int cb = cut_b;
++    const int mid_limit = min(sink_pages + mid_pages, max_sel - recent_pages);
++
++    for (int p = first_mid + tid; p < last_mid; p += 256) {
++        if (!d_pvalid[p]) continue;
++        if (bin_of(p) > cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < mid_limit) out_pages[idx] = p;
++        }
++    }
++    __syncthreads();
++
++    for (int p = first_mid + tid; p < last_mid; p += 256) {
++        if (!d_pvalid[p]) continue;
++        if (bin_of(p) == cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < mid_limit) out_pages[idx] = p;
++        }
++    }
++    __syncthreads();
++
++    const int mid_end = min(out_cnt, mid_limit);
++    for (int i = tid; i < sink_pages; i += 256) out_pages[i] = i;
++    for (int i = tid; i < recent_pages; i += 256) out_pages[mid_end + i] = last_mid + i;
++    if (tid == 0) d_n_sel[kh] = mid_end + recent_pages;
++}
++
++// ==================== 2-LEVEL MACRO-PAGE SCORER + TOPK (>64K) ====================
++
++// Stage 1a: Score all macro-pages (16 leaf pages = 512 tokens each) with exact upper bound (lambda=1.0).
++template <int D, int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_score_macro(
++        const char * __restrict__ Q_ptr,
++        int64_t nb02,
++        float scale,
++        int n_kv,
++        int max_pages,
++        int n_macro,
++        int sink_pages,
++        int mid_pages,
++        int recent_pages,
++        const int32_t * __restrict__ d_last_valid_page,
++        const half * __restrict__ d_mkmin,
++        const half * __restrict__ d_mkmax,
++        const uint8_t * __restrict__ d_mvalid,
++        float * __restrict__ d_mscores) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    const int first_mid   = sink_pages;
++    const int last_mid    = total_pages - recent_pages;
++    if (last_mid - first_mid <= mid_pages) return;
++
++    const int mp_first = first_mid / kMacroFactor;
++    const int mp_last  = min(n_macro, (last_mid + kMacroFactor - 1) / kMacroFactor);
++
++    const int tid      = threadIdx.x;
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int w_global = blockIdx.y * 8 + warp;
++    const int w_stride = gridDim.y * 8;
++
++    constexpr int N_H2 = D / 64;
++    float q0[GQA][N_H2], q1[GQA][N_H2];
++    const int h0 = kh * GQA;
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        const float * qh = reinterpret_cast<const float *>(Q_ptr + static_cast<size_t>(h0 + r) * nb02);
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const int d = (j * 32 + lane) * 2;
++            q0[r][j] = qh[d];
++            q1[r][j] = qh[d + 1];
++        }
++    }
++
++    for (int mp = mp_first + w_global; mp < mp_last; mp += w_stride) {
++        if (!d_mvalid[mp]) {
++            if (lane == 0) {
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) {
++                    d_mscores[(static_cast<size_t>(kh) * GQA + r) * n_macro + mp] = -1e30f;
++                }
++            }
++            continue;
++        }
++        const size_t base2 = (static_cast<size_t>(mp) * n_kv + kh) * (D / 2);
++        const half2 * kmin2 = reinterpret_cast<const half2 *>(d_mkmin) + base2;
++        const half2 * kmax2 = reinterpret_cast<const half2 *>(d_mkmax) + base2;
++
++        float acc[GQA];
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) acc[r] = 0.0f;
++
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const float2 mn = __half22float2(kmin2[j * 32 + lane]);
++            const float2 mx = __half22float2(kmax2[j * 32 + lane]);
++            const float mid0 = 0.5f * (mn.x + mx.x);
++            const float rad0 = 0.5f * (mx.x - mn.x); // exact upper bound (lambda=1.0)
++            const float mid1 = 0.5f * (mn.y + mx.y);
++            const float rad1 = 0.5f * (mx.y - mn.y);
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                const float v0 = q0[r][j];
++                const float v1 = q1[r][j];
++                acc[r] = fmaf(v0, mid0, fmaf(fabsf(v0), rad0, acc[r]));
++                acc[r] = fmaf(v1, mid1, fmaf(fabsf(v1), rad1, acc[r]));
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            const float s = htrc_warp_sum(acc[r]) * scale;
++            if (lane == 0) {
++                d_mscores[(static_cast<size_t>(kh) * GQA + r) * n_macro + mp] = s;
++            }
++        }
++    }
++}
++
++// Stage 1b: Select Top macro_k macro-pages per KV head.
++template <int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_topk_macro(
++        int n_kv,
++        int max_pages,
++        int n_macro,
++        int macro_k,
++        int sink_pages,
++        int mid_pages,
++        int recent_pages,
++        const int32_t * __restrict__ d_last_valid_page,
++        const uint8_t * __restrict__ d_mvalid,
++        const float * __restrict__ d_mscores,
++        int32_t * __restrict__ d_sel_macros,
++        int32_t * __restrict__ d_n_sel_macros) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    const int first_mid   = sink_pages;
++    const int last_mid    = total_pages - recent_pages;
++    if (last_mid - first_mid <= mid_pages) {
++        if (tid == 0) d_n_sel_macros[kh] = 0;
++        return;
++    }
++
++    const int mp_first = first_mid / kMacroFactor;
++    const int mp_last  = min(n_macro, (last_mid + kMacroFactor - 1) / kMacroFactor);
++    const int n_avail  = mp_last - mp_first;
++    int32_t * out_m    = d_sel_macros + static_cast<size_t>(kh) * macro_k;
++
++    if (n_avail <= macro_k) {
++        for (int i = tid; i < n_avail; i += 256) out_m[i] = mp_first + i;
++        if (tid == 0) d_n_sel_macros[kh] = n_avail;
++        return;
++    }
++
++    __shared__ int   hist[2048];
++    __shared__ float wmax[GQA][8];
++    __shared__ float hmax[GQA];
++    __shared__ int   cut_b;
++    __shared__ int   out_cnt;
++
++    for (int i = tid; i < 2048; i += 256) hist[i] = 0;
++
++    float lm[GQA];
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) lm[r] = -1e30f;
++
++    for (int mp = mp_first + tid; mp < mp_last; mp += 256) {
++        if (!d_mvalid[mp]) continue;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            lm[r] = fmaxf(lm[r], d_mscores[(static_cast<size_t>(kh) * GQA + r) * n_macro + mp]);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        lm[r] = htrc_warp_max(lm[r]);
++        if (lane == 0) wmax[r][warp] = lm[r];
++    }
++    __syncthreads();
++    if (tid < GQA) {
++        float bm = wmax[tid][0];
++        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, wmax[tid][w]);
++        hmax[tid] = bm;
++    }
++    __syncthreads();
++
++    auto bin_of = [&](int mp) -> int {
++        float c = -1e30f;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            c = fmaxf(c, d_mscores[(static_cast<size_t>(kh) * GQA + r) * n_macro + mp] - hmax[r]);
++        }
++        if (c <= -24.0f) return 0;
++        int b = static_cast<int>((c + 24.0f) * (2046.0f / 24.0f)) + 1;
++        return max(1, min(2047, b));
++    };
++
++    for (int mp = mp_first + tid; mp < mp_last; mp += 256) {
++        if (!d_mvalid[mp]) continue;
++        atomicAdd(&hist[bin_of(mp)], 1);
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        int cum = 0;
++        int cb = 0;
++        for (int b = 2047; b >= 0; --b) {
++            cum += hist[b];
++            if (cum >= macro_k) { cb = b; break; }
++        }
++        cut_b = cb;
++        out_cnt = 0;
++    }
++    __syncthreads();
++
++    const int cb = cut_b;
++    for (int mp = mp_first + tid; mp < mp_last; mp += 256) {
++        if (!d_mvalid[mp]) continue;
++        if (bin_of(mp) > cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < macro_k) out_m[idx] = mp;
++        }
++    }
++    __syncthreads();
++    for (int mp = mp_first + tid; mp < mp_last; mp += 256) {
++        if (!d_mvalid[mp]) continue;
++        if (bin_of(mp) == cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < macro_k) out_m[idx] = mp;
++        }
++    }
++    __syncthreads();
++    if (tid == 0) d_n_sel_macros[kh] = min(out_cnt, macro_k);
++}
++
++// Stage 2a: Score ONLY leaf pages inside selected macro-pages (compact candidate array).
++template <int D, int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_score_leaves_sparse(
++        const char * __restrict__ Q_ptr,
++        int64_t nb02,
++        float scale,
++        float lambda_r,
++        int n_kv,
++        int max_pages,
++        int macro_k,
++        int cand_cap,
++        int sink_pages,
++        int recent_pages,
++        const int32_t * __restrict__ d_last_valid_page,
++        const int32_t * __restrict__ d_sel_macros,
++        const int32_t * __restrict__ d_n_sel_macros,
++        const half * __restrict__ d_kmin,
++        const half * __restrict__ d_kmax,
++        const uint8_t * __restrict__ d_pvalid,
++        int32_t * __restrict__ d_cand_pages,
++        float * __restrict__ d_cand_scores) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++
++    const int n_sel_m = d_n_sel_macros[kh];
++    if (n_sel_m <= 0) return;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    const int first_mid   = sink_pages;
++    const int last_mid    = total_pages - recent_pages;
++    const int n_cand      = n_sel_m * kMacroFactor;
++
++    const int tid      = threadIdx.x;
++    const int warp     = tid >> 5;
++    const int lane     = tid & 31;
++    const int w_global = blockIdx.y * 8 + warp;
++    const int w_stride = gridDim.y * 8;
++
++    constexpr int N_H2 = D / 64;
++    float q0[GQA][N_H2], q1[GQA][N_H2];
++    const int h0 = kh * GQA;
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        const float * qh = reinterpret_cast<const float *>(Q_ptr + static_cast<size_t>(h0 + r) * nb02);
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const int d = (j * 32 + lane) * 2;
++            q0[r][j] = qh[d];
++            q1[r][j] = qh[d + 1];
++        }
++    }
++
++    const int32_t * sel_m = d_sel_macros + static_cast<size_t>(kh) * macro_k;
++    int32_t * cpages = d_cand_pages + static_cast<size_t>(kh) * cand_cap;
++
++    for (int ci = w_global; ci < n_cand; ci += w_stride) {
++        const int mp = sel_m[ci >> 4];
++        const int pg = mp * kMacroFactor + (ci & (kMacroFactor - 1));
++        if (pg < first_mid || pg >= last_mid || !d_pvalid[pg]) {
++            if (lane == 0) {
++                cpages[ci] = -1;
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) {
++                    d_cand_scores[(static_cast<size_t>(kh) * GQA + r) * cand_cap + ci] = -1e30f;
++                }
++            }
++            continue;
++        }
++
++        const size_t base2 = (static_cast<size_t>(pg) * n_kv + kh) * (D / 2);
++        const half2 * kmin2 = reinterpret_cast<const half2 *>(d_kmin) + base2;
++        const half2 * kmax2 = reinterpret_cast<const half2 *>(d_kmax) + base2;
++
++        float acc[GQA];
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) acc[r] = 0.0f;
++
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            const float2 mn = __half22float2(kmin2[j * 32 + lane]);
++            const float2 mx = __half22float2(kmax2[j * 32 + lane]);
++            const float mid0 = 0.5f * (mn.x + mx.x);
++            const float rad0 = 0.5f * (mx.x - mn.x) * lambda_r;
++            const float mid1 = 0.5f * (mn.y + mx.y);
++            const float rad1 = 0.5f * (mx.y - mn.y) * lambda_r;
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                const float v0 = q0[r][j];
++                const float v1 = q1[r][j];
++                acc[r] = fmaf(v0, mid0, fmaf(fabsf(v0), rad0, acc[r]));
++                acc[r] = fmaf(v1, mid1, fmaf(fabsf(v1), rad1, acc[r]));
++            }
++        }
++        if (lane == 0) cpages[ci] = pg;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            const float s = htrc_warp_sum(acc[r]) * scale;
++            if (lane == 0) {
++                d_cand_scores[(static_cast<size_t>(kh) * GQA + r) * cand_cap + ci] = s;
++            }
++        }
++    }
++}
++
++// Stage 2b: Max-normalized GQA pooling + Neighbor-1 dilation + 2048-bin Top-K over compact candidates.
++template <int GQA>
++__global__ void __launch_bounds__(256) k_ggml_htrc_topk_leaves_sparse(
++        int n_kv,
++        int max_pages,
++        int cand_cap,
++        int max_sel,
++        int sink_pages,
++        int mid_pages,
++        int recent_pages,
++        float halo_margin,
++        const int32_t * __restrict__ d_last_valid_page,
++        const int32_t * __restrict__ d_n_sel_macros,
++        const int32_t * __restrict__ d_cand_pages,
++        const float * __restrict__ d_cand_scores,
++        int32_t * __restrict__ d_sel_pages,
++        int32_t * __restrict__ d_n_sel) {
++    const int kh = blockIdx.x;
++    if (kh >= n_kv) return;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const int total_pages = min(max_pages, d_last_valid_page[0] + 1);
++    int32_t * out_pages = d_sel_pages + static_cast<size_t>(kh) * max_sel;
++
++    if (total_pages <= sink_pages + mid_pages + recent_pages) {
++        const int lim = min(total_pages, max_sel);
++        for (int p = tid; p < lim; p += 256) out_pages[p] = p;
++        if (tid == 0) d_n_sel[kh] = lim;
++        return;
++    }
++
++    const int last_mid = total_pages - recent_pages;
++    const int n_cand   = min(cand_cap, d_n_sel_macros[kh] * kMacroFactor);
++    const int32_t * cpages = d_cand_pages + static_cast<size_t>(kh) * cand_cap;
++
++    __shared__ int   hist[2048];
++    __shared__ float sh_c[kMaxMacroK * kMacroFactor]; // 4096 floats = 16 KB
++    __shared__ float wmax[GQA][8];
++    __shared__ float hmax[GQA];
++    __shared__ int   cut_b;
++    __shared__ int   out_cnt;
++
++    for (int i = tid; i < 2048; i += 256) hist[i] = 0;
++
++    float lm[GQA];
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) lm[r] = -1e30f;
++
++    for (int ci = tid; ci < n_cand; ci += 256) {
++        if (cpages[ci] < 0) continue;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            lm[r] = fmaxf(lm[r], d_cand_scores[(static_cast<size_t>(kh) * GQA + r) * cand_cap + ci]);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        lm[r] = htrc_warp_max(lm[r]);
++        if (lane == 0) wmax[r][warp] = lm[r];
++    }
++    __syncthreads();
++    if (tid < GQA) {
++        float bm = wmax[tid][0];
++        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, wmax[tid][w]);
++        hmax[tid] = bm;
++    }
++    __syncthreads();
++
++    // Populate normalized candidate scores into shared memory for O(1) neighbor dilation
++    for (int ci = tid; ci < n_cand; ci += 256) {
++        if (cpages[ci] < 0) {
++            sh_c[ci] = -1e30f;
++            continue;
++        }
++        float c = -1e30f;
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            c = fmaxf(c, d_cand_scores[(static_cast<size_t>(kh) * GQA + r) * cand_cap + ci] - hmax[r]);
++        }
++        sh_c[ci] = c;
++    }
++    __syncthreads();
++
++    auto bin_of = [&](int ci) -> int {
++        float c = sh_c[ci];
++        if (halo_margin >= 0.0f) {
++            const int sub = ci & (kMacroFactor - 1);
++            if (sub > 0)                c = fmaxf(c, sh_c[ci - 1] - halo_margin);
++            if (sub < kMacroFactor - 1) c = fmaxf(c, sh_c[ci + 1] - halo_margin);
++        }
++        if (c <= -24.0f) return 0;
++        int b = static_cast<int>((c + 24.0f) * (2046.0f / 24.0f)) + 1;
++        return max(1, min(2047, b));
++    };
++
++    for (int ci = tid; ci < n_cand; ci += 256) {
++        if (cpages[ci] < 0) continue;
++        atomicAdd(&hist[bin_of(ci)], 1);
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        int cum = 0;
++        int cb = 0;
++        for (int b = 2047; b >= 0; --b) {
++            cum += hist[b];
++            if (cum >= mid_pages) { cb = b; break; }
++        }
++        cut_b = cb;
++        out_cnt = sink_pages;
++    }
++    __syncthreads();
++
++    const int cb = cut_b;
++    const int mid_limit = min(sink_pages + mid_pages, max_sel - recent_pages);
++
++    for (int ci = tid; ci < n_cand; ci += 256) {
++        const int pg = cpages[ci];
++        if (pg < 0) continue;
++        if (bin_of(ci) > cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < mid_limit) out_pages[idx] = pg;
++        }
++    }
++    __syncthreads();
++
++    for (int ci = tid; ci < n_cand; ci += 256) {
++        const int pg = cpages[ci];
++        if (pg < 0) continue;
++        if (bin_of(ci) == cb) {
++            const int idx = atomicAdd(&out_cnt, 1);
++            if (idx < mid_limit) out_pages[idx] = pg;
++        }
++    }
++    __syncthreads();
++
++    const int mid_end = min(out_cnt, mid_limit);
++    for (int i = tid; i < sink_pages; i += 256) out_pages[i] = i;
++    for (int i = tid; i < recent_pages; i += 256) out_pages[mid_end + i] = last_mid + i;
++    if (tid == 0) d_n_sel[kh] = mid_end + recent_pages;
++}
++
++// ==================== HTRC v5: 6-HEAD GQA SHARED-KV DP4A + HALF2-VKQ ATTENTION ====================
++
++// Kernel 3: Block-sparse Split-K attention sharing EVERY K and V load across all GQA Q-heads in one warp,
++// using ggml's DP4A vec_dot_KQ + batched 32-token softmax + vectorized dequantize_V / half2 VKQ!
++// Grid: (n_kv, n_splits=32), Block: dim3(32, 4) = 128 threads (4 warps). Zero __syncthreads() in inner loop!
++template <int D, int GQA, ggml_type TYPE_K, ggml_type TYPE_V>
++__global__ void __launch_bounds__(128) k_ggml_htrc_attn_splitk(
++        const char * __restrict__ Q_ptr,
++        const char * __restrict__ K_ptr,
++        const char * __restrict__ V_ptr,
++        const half * __restrict__ mask_h,
++        int64_t nb02,
++        int64_t nb11,
++        int64_t nb12,
++        int64_t nb21,
++        int64_t nb22,
++        int kv_len,
++        int n_kv,
++        float scale,
++        float logit_softcap,
++        int page_size,
++        int max_sel,
++        const int32_t * __restrict__ d_sel_pages,
++        const int32_t * __restrict__ d_n_sel,
++        float * __restrict__ d_part_m,
++        float * __restrict__ d_part_l,
++        float * __restrict__ d_part_o,
++        int n_splits) {
++    const int kh = blockIdx.x;
++    const int sp = blockIdx.y;
++    if (kh >= n_kv || sp >= n_splits) return;
++
++    const int lane = threadIdx.x; // 0..31
++    const int warp = threadIdx.y; // 0..3
++    const int h0   = kh * GQA;
++
++    const int n_sel = d_n_sel[kh];
++    const int32_t * sel_pages = d_sel_pages + static_cast<size_t>(kh) * max_sel;
++    const int p_beg = (n_sel * sp) / n_splits;
++    const int p_end = (n_sel * (sp + 1)) / n_splits;
++
++    constexpr bool Q_q8_1 = (TYPE_K != GGML_TYPE_F16);
++    constexpr int  N_Q8   = D / (4 * 32); // 2 for D=256, 1 for D=128
++    constexpr int  N_H2   = D / 64;       // 4 for D=256, 2 for D=128
++    constexpr int  N_V4   = D / 128;      // 2 for D=256, 1 for D=128
++
++    __shared__ int    sh_q_i32[GQA][D / 4];
++    __shared__ float2 sh_q_ds[GQA][D / QK8_1];
++    __shared__ half   sh_KQ[4][GQA][32];
++
++    int    Q_i32[GQA][N_Q8];
++    float2 Q_ds[GQA][N_Q8];
++    half2  Q_h2[GQA][N_H2];
++
++    if constexpr (Q_q8_1) {
++        for (int r = warp; r < GQA; r += 4) {
++            const float * Q_f = reinterpret_cast<const float *>(Q_ptr + static_cast<size_t>(h0 + r) * nb02);
++#pragma unroll
++            for (int i0 = 0; i0 < D / 4; i0 += 32) {
++                quantize_q8_1_to_shared<float2, 32>(Q_f + i0 * 4, scale, sh_q_i32[r] + i0, sh_q_ds[r] + i0 / QI8_1);
++            }
++        }
++        __syncthreads();
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++#pragma unroll
++            for (int j = 0; j < N_Q8; ++j) {
++                const int i = j * 32 + lane;
++                Q_i32[r][j] = sh_q_i32[r][i];
++                Q_ds[r][j]  = sh_q_ds[r][i / QI8_1];
++            }
++        }
++    } else {
++#pragma unroll
++        for (int r = 0; r < GQA; ++r) {
++            const float * Q_f = reinterpret_cast<const float *>(Q_ptr + static_cast<size_t>(h0 + r) * nb02);
++#pragma unroll
++            for (int j = 0; j < N_H2; ++j) {
++                const int d = (j * 32 + lane) * 2;
++                Q_h2[r][j] = __floats2half2_rn(Q_f[d] * scale, Q_f[d + 1] * scale);
++            }
++        }
++    }
++
++    half2 VKQ[GQA][N_H2];
++    float KQ_max[GQA];
++    float KQ_sum[GQA];
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++#pragma unroll
++        for (int j = 0; j < N_H2; ++j) {
++            VKQ[r][j] = make_half2(0.0f, 0.0f);
++        }
++        KQ_max[r] = -1e20f;
++        KQ_sum[r] = 0.0f;
++    }
++
++    const char * k_head = K_ptr + static_cast<size_t>(kh) * nb12;
++    const char * v_head = V_ptr + static_cast<size_t>(kh) * nb22;
++
++    for (int pi = p_beg + warp; pi < p_end; pi += 4) {
++        const int pg    = sel_pages[pi];
++        const int k_beg = pg * page_size;
++        const int k_end = min(k_beg + page_size, kv_len);
++
++        for (int kb = k_beg; kb < k_end; kb += 32) {
++            const int tc = min(32, k_end - kb);
++            float KQ_reg[GQA];
++            float KQ_max_new[GQA];
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                KQ_reg[r]     = -1e20f;
++                KQ_max_new[r] = KQ_max[r];
++            }
++
++            // Pass 1: Load each K row ONCE into registers and dot against all GQA Q-heads!
++            for (int i_KQ = 0; i_KQ < tc; ++i_KQ) {
++                const int kp = kb + i_KQ;
++                float mv = 0.0f;
++                if (mask_h) {
++                    mv = __half2float(mask_h[kp]);
++                    if (mv < -1e4f) continue;
++                }
++
++                const char * krow = k_head + static_cast<size_t>(kp) * nb11;
++                float dots[GQA];
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) dots[r] = 0.0f;
++
++                if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
++                    const block_q8_0 * K_q8 = reinterpret_cast<const block_q8_0 *>(krow);
++#pragma unroll
++                    for (int j = 0; j < N_Q8; ++j) {
++                        const int k_KQ = j * 32 + lane;
++                        const int ib   = k_KQ / QI8_0;
++                        const int iqs  = k_KQ % QI8_0;
++                        int v;
++                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8[ib].qs + 4 * iqs);
++                        const float kd = __half2float(K_q8[ib].d);
++#pragma unroll
++                        for (int r = 0; r < GQA; ++r) {
++                            const int sumi = ggml_cuda_dp4a(v, Q_i32[r][j], 0);
++                            dots[r] = fmaf(kd * Q_ds[r][j].x, static_cast<float>(sumi), dots[r]);
++                        }
++                    }
++                } else if constexpr (TYPE_K == GGML_TYPE_Q4_0) {
++                    const block_q4_0 * K_q4 = reinterpret_cast<const block_q4_0 *>(krow);
++#pragma unroll
++                    for (int j = 0; j < N_Q8; ++j) {
++                        const int k_KQ  = j * 32 + lane;
++                        const int ib    = k_KQ / QI8_1;
++                        const int iqs4  = k_KQ % QI4_0;
++                        const int shift = k_KQ & (QI8_1 / 2);
++                        int v;
++                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q4[ib].qs + sizeof(int) * iqs4);
++                        v = (v >> shift) & 0x0F0F0F0F;
++                        const float kd = __half2float(K_q4[ib].d);
++#pragma unroll
++                        for (int r = 0; r < GQA; ++r) {
++                            const int sumi = ggml_cuda_dp4a(v, Q_i32[r][j], 0);
++                            dots[r] = fmaf(kd, sumi * Q_ds[r][j].x - (8.0f / QI8_1) * Q_ds[r][j].y, dots[r]);
++                        }
++                    }
++                } else {
++                    const half2 * kh2 = reinterpret_cast<const half2 *>(krow);
++#pragma unroll
++                    for (int j = 0; j < N_H2; ++j) {
++                        const float2 kv = __half22float2(kh2[j * 32 + lane]);
++#pragma unroll
++                        for (int r = 0; r < GQA; ++r) {
++                            const float2 qv = __half22float2(Q_h2[r][j]);
++                            dots[r] = fmaf(kv.x, qv.x, fmaf(kv.y, qv.y, dots[r]));
++                        }
++                    }
++                }
++
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) {
++                    float sum = htrc_warp_sum(dots[r]);
++                    if (logit_softcap != 0.0f) {
++                        sum = logit_softcap * tanhf(sum);
++                    }
++                    sum += mv;
++                    KQ_max_new[r] = fmaxf(KQ_max_new[r], sum + FATTN_KQ_MAX_OFFSET);
++                    if (lane == i_KQ) {
++                        KQ_reg[r] = sum;
++                    }
++                }
++            }
++
++            // Batched 32-token Softmax rescale across all GQA heads
++            bool any_valid = false;
++#pragma unroll
++            for (int r = 0; r < GQA; ++r) {
++                if (KQ_max_new[r] <= -1e19f) {
++                    sh_KQ[warp][r][lane] = __float2half_rn(0.0f);
++                    continue;
++                }
++                any_valid = true;
++                const float KQ_max_scale = (KQ_max[r] <= -1e19f) ? 0.0f : __expf(KQ_max[r] - KQ_max_new[r]);
++                KQ_max[r] = KQ_max_new[r];
++                const float w_tok = (lane < tc && KQ_reg[r] > -1e19f) ? __expf(KQ_reg[r] - KQ_max[r]) : 0.0f;
++                KQ_sum[r] = KQ_sum[r] * KQ_max_scale + w_tok;
++                sh_KQ[warp][r][lane] = __float2half_rn(w_tok);
++                const half2 ms_h2 = __float2half2_rn(KQ_max_scale);
++#pragma unroll
++                for (int j = 0; j < N_H2; ++j) {
++                    VKQ[r][j] = __hmul2(VKQ[r][j], ms_h2);
++                }
++            }
++            if (!any_valid) continue;
++            __syncwarp();
++
++            // Pass 2: Load each V row ONCE and accumulate into all GQA Q-heads!
++            for (int k0 = 0; k0 < tc; ++k0) {
++                const char * vrow = v_head + static_cast<size_t>(kb + k0) * nb21;
++                half2 KQ_k[GQA];
++#pragma unroll
++                for (int r = 0; r < GQA; ++r) {
++                    KQ_k[r] = __half2half2(sh_KQ[warp][r][k0]);
++                }
++#pragma unroll
++                for (int j = 0; j < N_V4; ++j) {
++                    half2 tmp[2];
++                    const int64_t i0 = static_cast<int64_t>(j) * 128 + lane * 4;
++                    if constexpr (TYPE_V == GGML_TYPE_Q4_0) {
++                        dequantize_V_q4_0<half, 4>(vrow, tmp, i0);
++                    } else if constexpr (TYPE_V == GGML_TYPE_Q8_0) {
++                        dequantize_V_q8_0<half, 4>(vrow, tmp, i0);
++                    } else {
++                        dequantize_V_f16<half, 4>(vrow, tmp, i0);
++                    }
++#pragma unroll
++                    for (int r = 0; r < GQA; ++r) {
++                        VKQ[r][j * 2 + 0] = __hfma2(tmp[0], KQ_k[r], VKQ[r][j * 2 + 0]);
++                        VKQ[r][j * 2 + 1] = __hfma2(tmp[1], KQ_k[r], VKQ[r][j * 2 + 1]);
++                    }
++                }
++            }
++        }
++    }
++
++    // Epilogue: reduce 4 warps per Q-head
++    __shared__ float sm_m[4];
++    __shared__ float sm_l[4];
++    __shared__ float sm_o[4][D];
++
++#pragma unroll
++    for (int r = 0; r < GQA; ++r) {
++        const float ls = htrc_warp_sum(KQ_sum[r]);
++        if (lane == 0) {
++            sm_m[warp] = KQ_max[r];
++            sm_l[warp] = ls;
++        }
++#pragma unroll
++        for (int j = 0; j < N_V4; ++j) {
++            const float2 f0 = __half22float2(VKQ[r][j * 2 + 0]);
++            const float2 f1 = __half22float2(VKQ[r][j * 2 + 1]);
++            const int d0 = j * 128 + lane * 4;
++            sm_o[warp][d0 + 0] = f0.x;
++            sm_o[warp][d0 + 1] = f0.y;
++            sm_o[warp][d0 + 2] = f1.x;
++            sm_o[warp][d0 + 3] = f1.y;
++        }
++        __syncthreads();
++
++        if (warp == 0) {
++            float mg = -1e20f;
++            if (sm_l[0] > 0.0f) mg = fmaxf(mg, sm_m[0]);
++            if (sm_l[1] > 0.0f) mg = fmaxf(mg, sm_m[1]);
++            if (sm_l[2] > 0.0f) mg = fmaxf(mg, sm_m[2]);
++            if (sm_l[3] > 0.0f) mg = fmaxf(mg, sm_m[3]);
++            const float w0 = (sm_l[0] > 0.0f) ? __expf(sm_m[0] - mg) : 0.0f;
++            const float w1 = (sm_l[1] > 0.0f) ? __expf(sm_m[1] - mg) : 0.0f;
++            const float w2 = (sm_l[2] > 0.0f) ? __expf(sm_m[2] - mg) : 0.0f;
++            const float w3 = (sm_l[3] > 0.0f) ? __expf(sm_m[3] - mg) : 0.0f;
++            const float lt = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
++
++            const size_t idx_sp = static_cast<size_t>(h0 + r) * n_splits + sp;
++            if (lane == 0) {
++                d_part_m[idx_sp] = mg;
++                d_part_l[idx_sp] = lt;
++            }
++            float * out_sp = d_part_o + idx_sp * D;
++#pragma unroll
++            for (int b = 0; b < D / 32; ++b) {
++                const int d = b * 32 + lane;
++                out_sp[d] = sm_o[0][d] * w0 + sm_o[1][d] * w1 + sm_o[2][d] * w2 + sm_o[3][d] * w3;
++            }
++        }
++        __syncthreads();
++    }
++}
++
++// Kernel 4: Merge Split-K partials -> dst[h * D + d].
++template <int D>
++__global__ void __launch_bounds__(D) k_ggml_htrc_merge(
++        const float * __restrict__ d_part_m,
++        const float * __restrict__ d_part_l,
++        const float * __restrict__ d_part_o,
++        const float * __restrict__ sinks,
++        float * __restrict__ dst_f,
++        int n_head,
++        int n_splits) {
++    const int h = blockIdx.x;
++    const int d = threadIdx.x;
++    if (h >= n_head) return;
++
++    const size_t base = static_cast<size_t>(h) * n_splits;
++    float mg = sinks ? sinks[h] : -1e30f;
++    for (int s = 0; s < n_splits; ++s) {
++        if (d_part_l[base + s] > 0.0f) mg = fmaxf(mg, d_part_m[base + s]);
++    }
++    float lt  = sinks ? __expf(sinks[h] - mg) : 0.0f;
++    float acc = 0.0f;
++    for (int s = 0; s < n_splits; ++s) {
++        const float ls = d_part_l[base + s];
++        if (ls > 0.0f) {
++            const float w = __expf(d_part_m[base + s] - mg);
++            lt  += ls * w;
++            acc  = fmaf(d_part_o[(base + s) * D + d], w, acc);
++        }
++    }
++    dst_f[static_cast<size_t>(h) * D + d] = (lt > 0.0f) ? (acc / lt) : 0.0f;
++}
++
++struct LayerBoxCache {
++    half *    d_kmin   = nullptr;
++    half *    d_kmax   = nullptr;
++    uint8_t * d_pvalid = nullptr;
++    half *    d_mkmin  = nullptr;
++    half *    d_mkmax  = nullptr;
++    uint8_t * d_mvalid = nullptr;
++    int       cap_pages = 0;
++    int       cap_macro = 0;
++    int       n_kv      = 0;
++    int       D         = 0;
++    bool      dirty     = true;
++    int       last_kv_len = 0;
++    uint64_t  identity = 0, revision = 0;
++    bool      macros_ready = false;
++
++    void release() noexcept {
++        if (d_kmin)   { cudaFree(d_kmin);   d_kmin   = nullptr; }
++        if (d_kmax)   { cudaFree(d_kmax);   d_kmax   = nullptr; }
++        if (d_pvalid) { cudaFree(d_pvalid); d_pvalid = nullptr; }
++        if (d_mkmin)  { cudaFree(d_mkmin);  d_mkmin  = nullptr; }
++        if (d_mkmax)  { cudaFree(d_mkmax);  d_mkmax  = nullptr; }
++        if (d_mvalid) { cudaFree(d_mvalid); d_mvalid = nullptr; }
++        cap_pages = 0;
++        cap_macro = 0;
++        dirty = true;
++    }
++
++    bool ensure(int need_pages, int kv_heads, int head_dim, bool preserve, cudaStream_t stream) {
++        const int need_macro = (need_pages + kMacroFactor - 1) / kMacroFactor;
++        if (need_pages <= cap_pages && need_macro <= cap_macro && kv_heads == n_kv && head_dim == D &&
++            d_kmin && d_kmax && d_pvalid && d_mkmin && d_mkmax && d_mvalid) {
++            return true;
++        }
++        LayerBoxCache old = *this;
++        const bool keep = preserve && !old.dirty && old.n_kv == kv_heads && old.D == head_dim && old.cap_pages > 0;
++        *this = {};
++        const int alloc_pages = std::max(need_pages, std::max(256, old.cap_pages * 2));
++        const int alloc_macro = (alloc_pages + kMacroFactor - 1) / kMacroFactor;
++        const size_t box_bytes   = static_cast<size_t>(alloc_pages) * kv_heads * head_dim * sizeof(half);
++        const size_t macro_bytes = static_cast<size_t>(alloc_macro) * kv_heads * head_dim * sizeof(half);
++        if (cudaMalloc(&d_kmin,   box_bytes)   != cudaSuccess ||
++            cudaMalloc(&d_kmax,   box_bytes)   != cudaSuccess ||
++            cudaMalloc(&d_pvalid, alloc_pages * sizeof(uint8_t)) != cudaSuccess ||
++            cudaMalloc(&d_mkmin,  macro_bytes) != cudaSuccess ||
++            cudaMalloc(&d_mkmax,  macro_bytes) != cudaSuccess ||
++            cudaMalloc(&d_mvalid, alloc_macro * sizeof(uint8_t)) != cudaSuccess) {
++            cudaGetLastError();
++            release();
++            *this = old;
++            return false;
++        }
++        auto copy = [&](void * dst, const void * src, size_t bytes) {
++            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
++        };
++        const size_t box_stride = static_cast<size_t>(kv_heads) * head_dim * sizeof(half);
++        bool ok = cudaMemsetAsync(d_pvalid, 0, alloc_pages, stream) == cudaSuccess &&
++                  cudaMemsetAsync(d_mvalid, 0, alloc_macro, stream) == cudaSuccess;
++        if (ok && keep) {
++            ok = copy(d_kmin, old.d_kmin, old.cap_pages * box_stride) &&
++                 copy(d_kmax, old.d_kmax, old.cap_pages * box_stride) &&
++                 copy(d_pvalid, old.d_pvalid, old.cap_pages) &&
++                 copy(d_mkmin, old.d_mkmin, old.cap_macro * box_stride) &&
++                 copy(d_mkmax, old.d_mkmax, old.cap_macro * box_stride) &&
++                 copy(d_mvalid, old.d_mvalid, old.cap_macro);
++        }
++        ok = (cudaStreamSynchronize(stream) == cudaSuccess) && ok;
++        if (!ok) {
++            release();
++            *this = old;
++            return false;
++        }
++        if (keep) {
++            last_kv_len = old.last_kv_len;
++            identity = old.identity;
++            revision = old.revision;
++            macros_ready = old.macros_ready;
++        }
++        old.release();
++        cap_pages = alloc_pages;
++        cap_macro = alloc_macro;
++        n_kv = kv_heads;
++        D = head_dim;
++        dirty = !keep;
++        return true;
++    }
++};
++
++struct HtrcManager {
++    bool  enabled     = false;
++    std::once_flag init_once;
++    int   page_size   = 32;
++    int   sink_pages  = 4;
++    int   mid_pages   = 192;   // 6144 tokens default
++    int   recent_pages = 32;   // 1024 tokens default
++    int   macro_k     = 128;   // 128 macro-pages = 2048 leaf pages = 65536 tok screened at coarse level
++    int   splits      = 32;    // Split-K blocks per KV head (32 * 4 = 128 blocks)
++    float lambda_r    = 1.0f;
++    float halo_margin = 0.12f; // neighbor-1 page dilation margin (<0 disables)
++    bool  banner_printed = false;
++
++    std::mutex mu;
++    std::unordered_map<const void *, LayerBoxCache> layers;
++
++    // Shared scratch buffers
++    int32_t * d_last_valid_page = nullptr;
++    float *   d_scores          = nullptr; // 1-level leaf scores or macro scores
++    int32_t * d_sel_macros      = nullptr;
++    int32_t * d_n_sel_macros    = nullptr;
++    int32_t * d_cand_pages      = nullptr;
++    float *   d_cand_scores     = nullptr;
++    int32_t * d_sel_pages       = nullptr;
++    int32_t * d_n_sel           = nullptr;
++    float *   d_part_m          = nullptr;
++    float *   d_part_l          = nullptr;
++    float *   d_part_o          = nullptr;
++
++    int sc_cap_pages = 0;
++    int sc_n_head    = 0;
++    int sc_n_kv      = 0;
++    int sc_max_sel   = 0;
++    int sc_macro_k   = 0;
++    int sc_D         = 0;
++
++    void init_env() {
++        const char * e = std::getenv("LLAMA_HTRC");
++        enabled = e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
++        if (!enabled) return;
++
++        auto env_int = [](const char * name, int def, int lo, int hi) {
++            const char * s = std::getenv(name);
++            return (s && s[0]) ? std::max(lo, std::min(hi, std::atoi(s))) : def;
++        };
++        page_size = env_int("LLAMA_HTRC_PAGE", 32, 16, 128);
++        const int sink_tok   = env_int("LLAMA_HTRC_SINK",   128,  0, 4096);
++        const int mid_tok    = env_int("LLAMA_HTRC_BUDGET", 6144, 64, 65536);
++        const int recent_tok = env_int("LLAMA_HTRC_RECENT", 1024, 64, 16384);
++        sink_pages   = (sink_tok > 0) ? std::max(1, (sink_tok + page_size - 1) / page_size) : 0;
++        mid_pages    = std::max(1, (mid_tok + page_size - 1) / page_size);
++        recent_pages = std::max(1, (recent_tok + page_size - 1) / page_size);
++
++        const int default_mk = std::min(kMaxMacroK, std::max(128, (mid_pages * 10 + kMacroFactor - 1) / kMacroFactor));
++        macro_k = env_int("LLAMA_HTRC_MACRO_K", default_mk, 32, kMaxMacroK);
++        splits  = env_int("LLAMA_HTRC_SPLITS", 32, 4, kHtrcSplits);
++
++        if (const char * ls = std::getenv("LLAMA_HTRC_LAMBDA"); ls && ls[0]) {
++            lambda_r = std::max(0.0f, std::min(2.0f, static_cast<float>(std::atof(ls))));
++        }
++        if (const char * hs = std::getenv("LLAMA_HTRC_HALO"); hs && hs[0]) {
++            halo_margin = static_cast<float>(std::atof(hs));
++        }
++    }
++
++    void release_scratch() noexcept {
++        auto freep = [](auto *& p) { if (p) { cudaFree(p); p = nullptr; } };
++        freep(d_last_valid_page);
++        freep(d_scores);
++        freep(d_sel_macros);
++        freep(d_n_sel_macros);
++        freep(d_cand_pages);
++        freep(d_cand_scores);
++        freep(d_sel_pages);
++        freep(d_n_sel);
++        freep(d_part_m);
++        freep(d_part_l);
++        freep(d_part_o);
++        sc_cap_pages = sc_n_head = sc_n_kv = sc_max_sel = sc_macro_k = sc_D = 0;
++    }
++
++    void release_range(const void * base, size_t bytes) {
++        const auto start = reinterpret_cast<uintptr_t>(base);
++        std::lock_guard<std::mutex> lk(mu);
++        for (auto it = layers.begin(); it != layers.end();) {
++            const auto address = reinterpret_cast<uintptr_t>(it->first);
++            if (address >= start && address - start < bytes) {
++                it->second.release();
++                it = layers.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        if (layers.empty()) {
++            release_scratch();
++        }
++    }
++
++    bool ensure_scratch(int need_pages, int n_head, int n_kv, int D, int max_sel, int mk) {
++        if (d_last_valid_page && need_pages <= sc_cap_pages && n_head <= sc_n_head &&
++            n_kv <= sc_n_kv && max_sel <= sc_max_sel && mk <= sc_macro_k && D <= sc_D) {
++            return true;
++        }
++        const int ap = std::max(need_pages, std::max(256, sc_cap_pages * 2));
++        const int ah = std::max(n_head, sc_n_head);
++        const int ak = std::max(n_kv, sc_n_kv);
++        const int as = std::max(max_sel, sc_max_sel);
++        const int am = std::max(mk, sc_macro_k);
++        const int ac = am * kMacroFactor;
++        const int ad = std::max(D, sc_D);
++        release_scratch();
++
++        if (cudaMalloc(&d_last_valid_page, sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_scores,       static_cast<size_t>(ah) * ap * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&d_sel_macros,   static_cast<size_t>(ak) * am * sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_n_sel_macros, static_cast<size_t>(ak) * sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_cand_pages,   static_cast<size_t>(ak) * ac * sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_cand_scores,  static_cast<size_t>(ah) * ac * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&d_sel_pages,    static_cast<size_t>(ak) * as * sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_n_sel,        static_cast<size_t>(ak) * sizeof(int32_t)) != cudaSuccess ||
++            cudaMalloc(&d_part_m,       static_cast<size_t>(ah) * kHtrcSplits * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&d_part_l,       static_cast<size_t>(ah) * kHtrcSplits * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&d_part_o,       static_cast<size_t>(ah) * kHtrcSplits * ad * sizeof(float)) != cudaSuccess) {
++            cudaGetLastError();
++            release_scratch(); // Never publish partially allocated pointers or old capacity.
++            return false;
++        }
++        sc_cap_pages = ap;
++        sc_n_head = ah;
++        sc_n_kv = ak;
++        sc_max_sel = as;
++        sc_macro_k = am;
++        sc_D = ad;
++        return true;
++    }
++
++    template <int D, int GQA, ggml_type TYPE_K, ggml_type TYPE_V>
++    bool dispatch_typed(
++            cudaStream_t st,
++            const ggml_tensor * Q,
++            const ggml_tensor * K,
++            const ggml_tensor * V,
++            const ggml_tensor * mask,
++            const ggml_tensor * sinks,
++            ggml_tensor * dst,
++            float scale,
++            float logit_softcap,
++            LayerBoxCache & lc,
++            int n_pages,
++            int max_sel,
++            bool need_full_build,
++            bool journaled,
++            int first_page) {
++        const int kv_len  = static_cast<int>(K->ne[1]);
++        const int n_head  = static_cast<int>(Q->ne[2]);
++        const int n_kv    = static_cast<int>(K->ne[2]);
++        const int n_macro = (n_pages + kMacroFactor - 1) / kMacroFactor;
++        const half * mask_h   = mask  ? reinterpret_cast<const half *>(mask->data)   : nullptr;
++        const float * sinks_f = sinks ? reinterpret_cast<const float *>(sinks->data) : nullptr;
++
++        const int cand_cap = macro_k * kMacroFactor;
++        const bool use_two_level = (n_pages > cand_cap + sink_pages + recent_pages);
++
++        if (need_full_build || journaled) {
++            const int leaf_start = need_full_build ? 0 : first_page;
++            if (leaf_start < n_pages) {
++                k_ggml_htrc_build_all<D, TYPE_K><<<dim3(n_kv, n_pages - leaf_start), D, 0, st>>>(
++                    static_cast<const char *>(K->data), mask_h, kv_len,
++                    K->nb[1], K->nb[2], n_kv, page_size, n_pages, leaf_start,
++                    lc.d_kmin, lc.d_kmax, lc.d_pvalid);
++            }
++            if (use_two_level) {
++                const int macro_start = need_full_build || !lc.macros_ready ? 0 : leaf_start / kMacroFactor;
++                if (macro_start < n_macro) {
++                    k_ggml_htrc_build_macro_all<D><<<dim3(n_kv, n_macro - macro_start), D, 0, st>>>(
++                        n_kv, n_pages, n_macro, macro_start,
++                        lc.d_kmin, lc.d_kmax, lc.d_pvalid,
++                        lc.d_mkmin, lc.d_mkmax, lc.d_mvalid);
++                }
++            }
++        }
++
++        k_ggml_htrc_find_last_valid<<<1, 256, 0, st>>>(
++            mask_h, kv_len, page_size, n_pages, d_last_valid_page);
++
++        if (!need_full_build && !journaled) {
++            k_ggml_htrc_update_tail<D, TYPE_K><<<dim3(n_kv, 2), D, 0, st>>>(
++                static_cast<const char *>(K->data), mask_h, kv_len,
++                K->nb[1], K->nb[2], n_kv, page_size, n_pages,
++                d_last_valid_page, lc.d_kmin, lc.d_kmax, lc.d_pvalid);
++            if (use_two_level) {
++                k_ggml_htrc_update_tail_macro<D><<<dim3(n_kv, 2), D, 0, st>>>(
++                    n_kv, n_pages, n_macro, d_last_valid_page,
++                    lc.d_kmin, lc.d_kmax, lc.d_pvalid,
++                    lc.d_mkmin, lc.d_mkmax, lc.d_mvalid);
++            }
++        }
++        lc.macros_ready = use_two_level;
++
++        if (use_two_level) {
++            k_ggml_htrc_score_macro<D, GQA><<<dim3(n_kv, 16), 256, 0, st>>>(
++                static_cast<const char *>(Q->data), Q->nb[2],
++                scale, n_kv, n_pages, n_macro,
++                sink_pages, mid_pages, recent_pages,
++                d_last_valid_page, lc.d_mkmin, lc.d_mkmax, lc.d_mvalid, d_scores);
++
++            k_ggml_htrc_topk_macro<GQA><<<n_kv, 256, 0, st>>>(
++                n_kv, n_pages, n_macro, macro_k,
++                sink_pages, mid_pages, recent_pages,
++                d_last_valid_page, lc.d_mvalid, d_scores, d_sel_macros, d_n_sel_macros);
++
++            k_ggml_htrc_score_leaves_sparse<D, GQA><<<dim3(n_kv, 32), 256, 0, st>>>(
++                static_cast<const char *>(Q->data), Q->nb[2],
++                scale, lambda_r, n_kv, n_pages, macro_k, cand_cap,
++                sink_pages, recent_pages,
++                d_last_valid_page, d_sel_macros, d_n_sel_macros,
++                lc.d_kmin, lc.d_kmax, lc.d_pvalid,
++                d_cand_pages, d_cand_scores);
++
++            k_ggml_htrc_topk_leaves_sparse<GQA><<<n_kv, 256, 0, st>>>(
++                n_kv, n_pages, cand_cap, max_sel,
++                sink_pages, mid_pages, recent_pages, halo_margin,
++                d_last_valid_page, d_n_sel_macros,
++                d_cand_pages, d_cand_scores, d_sel_pages, d_n_sel);
++        } else {
++            k_ggml_htrc_score_pages_1lvl<D, GQA><<<dim3(n_kv, 32), 256, 0, st>>>(
++                static_cast<const char *>(Q->data), Q->nb[2],
++                scale, lambda_r, n_kv, n_pages,
++                sink_pages, mid_pages, recent_pages,
++                d_last_valid_page, lc.d_kmin, lc.d_kmax, lc.d_pvalid, d_scores);
++
++            k_ggml_htrc_topk_pages_1lvl<GQA><<<n_kv, 256, 0, st>>>(
++                n_kv, n_pages, max_sel,
++                sink_pages, mid_pages, recent_pages, halo_margin,
++                d_last_valid_page, lc.d_pvalid, d_scores, d_sel_pages, d_n_sel);
++        }
++
++        const int active_splits = splits;
++        k_ggml_htrc_attn_splitk<D, GQA, TYPE_K, TYPE_V><<<dim3(n_kv, active_splits), dim3(32, 4), 0, st>>>(
++            static_cast<const char *>(Q->data),
++            static_cast<const char *>(K->data),
++            static_cast<const char *>(V->data),
++            mask_h,
++            Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2],
++            kv_len, n_kv, scale, logit_softcap, page_size, max_sel,
++            d_sel_pages, d_n_sel, d_part_m, d_part_l, d_part_o, active_splits);
++
++        k_ggml_htrc_merge<D><<<n_head, D, 0, st>>>(
++            d_part_m, d_part_l, d_part_o, sinks_f,
++            static_cast<float *>(dst->data), n_head, active_splits);
++
++        return true;
++    }
++
++    bool try_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++        std::call_once(init_once, [&] { init_env(); });
++        if (!enabled) return false;
++
++        const ggml_tensor * Q     = dst->src[0];
++        const ggml_tensor * K     = dst->src[1];
++        const ggml_tensor * V     = dst->src[2];
++        const ggml_tensor * mask  = dst->src[3];
++        const ggml_tensor * sinks = dst->src[4];
++
++        if (Q->ne[1] != 1 || Q->ne[3] != 1) {
++            std::lock_guard<std::mutex> lk(mu);
++            auto it = layers.find(K->data);
++            uint64_t identity = 0, revision = 0;
++            uint32_t first_row = 0;
++            if (it != layers.end() && !ggml_cuda_elastic_changes(K, identity, revision, first_row)) {
++                it->second.dirty = true;
++            }
++            ggml_cuda_htrc_dirty_flag().store(true, std::memory_order_release);
++            return false;
++        }
++
++        if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++        const bool kv_ok =
++            (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) ||
++            (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) ||
++            (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
++            (K->type == GGML_TYPE_F16  && V->type == GGML_TYPE_F16);
++        if (!kv_ok) return false;
++        if (mask && mask->type != GGML_TYPE_F16) return false;
++        if (Q->ne[0] != V->ne[0] || (Q->ne[0] != 256 && Q->ne[0] != 128)) return false;
++        if (Q->ne[2] % K->ne[2] != 0) return false;
++
++        const int D   = static_cast<int>(Q->ne[0]);
++        const int gqa = static_cast<int>(Q->ne[2] / K->ne[2]);
++        if (gqa != 6 && gqa != 4 && gqa != 8 && gqa != 2 && gqa != 3) return false;
++
++        float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
++        std::memcpy(&scale,         reinterpret_cast<const float *>(dst->op_params) + 0, sizeof(float));
++        std::memcpy(&max_bias,      reinterpret_cast<const float *>(dst->op_params) + 1, sizeof(float));
++        std::memcpy(&logit_softcap, reinterpret_cast<const float *>(dst->op_params) + 2, sizeof(float));
++        if (max_bias != 0.0f) return false;
++        if (logit_softcap != 0.0f) scale /= logit_softcap;
++
++        const int kv_len  = static_cast<int>(K->ne[1]);
++        const int n_pages = (kv_len + page_size - 1) / page_size;
++        const int max_sel = sink_pages + mid_pages + recent_pages;
++
++        if (n_pages <= max_sel) {
++            return false;
++        }
++
++        cudaStream_t st = ctx.stream();
++        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++        const bool capturing = (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
++
++        std::lock_guard<std::mutex> lk(mu);
++        LayerBoxCache & lc = layers[K->data];
++        auto identity = lc.identity;
++        auto revision = lc.revision;
++        uint32_t first_row = 0;
++        const bool journaled = ggml_cuda_elastic_changes(K, identity, revision, first_row);
++        if (capturing && journaled) return false;
++        if (!capturing) {
++            if (!lc.ensure(n_pages, static_cast<int>(K->ne[2]), D,
++                           journaled && identity == lc.identity, st)) return false;
++            if (!ensure_scratch(n_pages, static_cast<int>(Q->ne[2]), static_cast<int>(K->ne[2]), D, max_sel, macro_k)) return false;
++        } else {
++            if (!lc.d_kmin || n_pages > lc.cap_pages || !d_last_valid_page || n_pages > sc_cap_pages) {
++                return false;
++            }
++        }
++
++        const bool need_full_build = (!capturing) && (lc.dirty ||
++            (journaled ? identity != lc.identity || first_row == 0 : lc.last_kv_len != kv_len));
++        // Rounding down deliberately refreshes the prior partial leaf and
++        // covers newly exposed padded rows even when the shape changes.
++        int first_page = n_pages;
++        if (journaled && !need_full_build) {
++            first_page = ggml_elastic_kv::first_changed_page(lc.last_kv_len, kv_len, first_row, page_size);
++            if (lc.last_kv_len != kv_len && std::getenv("LLAMA_KV_ELASTIC_TRACE")) {
++                std::fprintf(stderr, "[HTRC elastic] rows %d -> %d, reuse %d leaf pages, refresh %d\n",
++                              lc.last_kv_len, kv_len, first_page, n_pages - first_page);
++            }
++        }
++        lc.identity = identity;
++        lc.revision = revision;
++        lc.dirty = false;
++        lc.last_kv_len = kv_len;
++
++        if (!banner_printed) {
++            banner_printed = true;
++            std::fprintf(stderr,
++                "[GGML-HTRC v5] active: D=%d GQA=%d kv=%s/%s page=%d sink=%d mid=%d recent=%d (attend<=%d tok, macro_k=%d, splits=%d, halo=%.2f, lambda=%.2f)\n",
++                D, gqa, ggml_type_name(K->type), ggml_type_name(V->type), page_size,
++                sink_pages * page_size, mid_pages * page_size, recent_pages * page_size,
++                max_sel * page_size, macro_k, splits, halo_margin, lambda_r);
++        }
++
++        auto run_type = [&](auto d_tag, auto gqa_tag) -> bool {
++            constexpr int DD = decltype(d_tag)::value;
++            constexpr int GG = decltype(gqa_tag)::value;
++            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
++                return dispatch_typed<DD, GG, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(st, Q, K, V, mask, sinks, dst, scale, logit_softcap, lc, n_pages, max_sel, need_full_build, journaled, first_page);
++            } else if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
++                return dispatch_typed<DD, GG, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(st, Q, K, V, mask, sinks, dst, scale, logit_softcap, lc, n_pages, max_sel, need_full_build, journaled, first_page);
++            } else if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
++                return dispatch_typed<DD, GG, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(st, Q, K, V, mask, sinks, dst, scale, logit_softcap, lc, n_pages, max_sel, need_full_build, journaled, first_page);
++            } else {
++                return dispatch_typed<DD, GG, GGML_TYPE_F16, GGML_TYPE_F16>(st, Q, K, V, mask, sinks, dst, scale, logit_softcap, lc, n_pages, max_sel, need_full_build, journaled, first_page);
++            }
++        };
++
++        if (D == 256) {
++            if (gqa == 6) return run_type(std::integral_constant<int, 256>{}, std::integral_constant<int, 6>{});
++            if (gqa == 8) return run_type(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{});
++            if (gqa == 4) return run_type(std::integral_constant<int, 256>{}, std::integral_constant<int, 4>{});
++            if (gqa == 2) return run_type(std::integral_constant<int, 256>{}, std::integral_constant<int, 2>{});
++            if (gqa == 3) return run_type(std::integral_constant<int, 256>{}, std::integral_constant<int, 3>{});
++        } else if (D == 128) {
++            if (gqa == 6) return run_type(std::integral_constant<int, 128>{}, std::integral_constant<int, 6>{});
++            if (gqa == 8) return run_type(std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{});
++            if (gqa == 4) return run_type(std::integral_constant<int, 128>{}, std::integral_constant<int, 4>{});
++            if (gqa == 2) return run_type(std::integral_constant<int, 128>{}, std::integral_constant<int, 2>{});
++            if (gqa == 3) return run_type(std::integral_constant<int, 128>{}, std::integral_constant<int, 3>{});
++        }
++        return false;
++    }
++};
++
++inline HtrcManager & manager(int device) {
++    static HtrcManager managers[GGML_CUDA_MAX_DEVICES];
++    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
++    return managers[device];
++}
++
++} // namespace ggml_htrc
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -603,6 +603,19 @@
+         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
+         const int32_t * const __restrict__ indices) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    if (stride_mask == -1) {
++        // The descriptor is only dispatched to the dense MMA family. The
++        // existing block barriers also publish these regular shared stores.
++        const int32_t * ends = reinterpret_cast<const int32_t *>(mask_h);
++        const int tid = threadIdx.y*warp_size + threadIdx.x;
++        for (int e = tid; e < ncols1*nbatch_fa; e += nwarps*warp_size) {
++            const int j = e/nbatch_fa;
++            const int i = e%nbatch_fa;
++            const int query = fastmodulo(j0 + j, ne01);
++            tile_mask[j*(nbatch_fa + 8) + i] = half(i >= i_sup || k_VKQ_0 + i < ends[query] ? 0.0f : -INFINITY);
++        }
++        return;
++    }
+     if constexpr (use_cp_async) {
+         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
+         static_assert(!oob_check, "OOB check incompatible with cp_async");
+@@ -2012,7 +2025,7 @@
+     const int stride_Q2   = nb02 / sizeof(float2);
+     // Quantized K/V: byte strides, the tile loader dequantizes block pairs straight out of the cache.
+     const int stride_K    = type_KV == GGML_TYPE_F16 ? nb11 / sizeof(half2) : nb11;
+-    const int stride_mask = nb31 / sizeof(half);
++    const int stride_mask = nb31 == -1 ? -1 : int(nb31 / sizeof(half));
+ 
+     const int stride_V = V_is_K_view ? stride_K : (type_KV == GGML_TYPE_F16 ? nb21 / sizeof(half2) : nb21);
+ 
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -3,7 +3,21 @@
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
++#include "fattn-htrc.cuh"
+ #include "fattn.cuh"
++
++std::atomic<bool> & ggml_cuda_htrc_dirty_flag() {
++    static std::atomic<bool> flag{false};
++    return flag;
++}
++
++bool ggml_cuda_htrc_consume_dirty() {
++    return ggml_cuda_htrc_dirty_flag().exchange(false, std::memory_order_acq_rel);
++}
++
++void ggml_cuda_htrc_release_kv(int device, const void * base, size_t bytes) {
++    ggml_htrc::manager(device).release_range(base, bytes);
++}
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ // one list per group of ncols1 queries: a column is selected if any query of the group can see it
+@@ -145,7 +159,7 @@
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+ 
+     return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
++        mask != nullptr && mask->type == GGML_TYPE_F16 && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+         K->ne[1] >= std::max<int64_t>(4096, 2*n_gather);
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -214,7 +228,7 @@
+     //     are put into the template specialization without GQA optimizations.
+     bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+     for (const ggml_tensor * t : {Q, K, V, mask}) {
+-        if (t == nullptr || ggml_is_quantized(t->type)) {
++        if (t == nullptr || (t == mask && t->type == GGML_TYPE_I32) || ggml_is_quantized(t->type)) {
+             continue;
+         }
+         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+@@ -608,7 +622,7 @@
+     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
+     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+     for (const ggml_tensor * t : {Q, K, V, mask}) {
+-        if (t == nullptr || ggml_is_quantized(t->type)) {
++        if (t == nullptr || (t == mask && t->type == GGML_TYPE_I32) || ggml_is_quantized(t->type)) {
+             continue;
+         }
+         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+@@ -620,6 +634,15 @@
+     }
+ 
+     const int cc = ggml_cuda_info().devices[device].cc;
++
++    if (mask && mask->type == GGML_TYPE_I32) {
++        const bool supported = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
++            Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 &&
++            Q->ne[1] > 8 && Q->ne[3] == 1 && gqa_ratio == 6 && gqa_opt_applies &&
++            K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 &&
++            mask->ne[0] == 1 && mask->ne[1] == Q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1;
++        return supported ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
++    }
+ 
+     switch (K->ne[0]) {
+         case  40:
+@@ -950,6 +973,12 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// Updated on the single-slot server thread between synchronized requests.
++static std::atomic<bool> live_htrc_enabled{true};
++void ggml_cuda_live_htrc(bool enabled) {
++    live_htrc_enabled.store(enabled, std::memory_order_relaxed);
++}
++
+ // ggml-cuda.cu: host-tail staging of tiered buffers (ggml_backend_cuda_tier_buffer_type)
+ void * ggml_cuda_tier_stage(int device, const void * ptr, size_t nbytes, cudaStream_t stream);
+ 
+@@ -969,6 +998,18 @@
+     // that stay below the tier line. The staged bytes are the same bytes, so results are unchanged.
+     ggml_tensor * K = dst->src[1];
+     ggml_tensor * V = dst->src[2];
++    // HTRC may cache stable VRAM addresses, including an admitted elastic
++    // buffer. A tiered buffer's staging aliases still go through native FA.
++    if (K && V && K->buffer && V->buffer) {
++        const auto device_type = ggml_backend_cuda_buffer_type(ctx.device);
++        const bool ordinary = ggml_backend_buffer_get_type(K->buffer) == device_type &&
++                              ggml_backend_buffer_get_type(V->buffer) == device_type;
++        const bool elastic = K->buffer == V->buffer && ggml_cuda_is_elastic_kv(K->buffer, ctx.device);
++        if ((ordinary || elastic) && live_htrc_enabled.load(std::memory_order_relaxed) &&
++                ggml_htrc::manager(ctx.device).try_run(ctx, dst)) {
++            return;
++        }
++    }
+     void * K_data = K ? K->data : nullptr;
+     void * V_data = V ? V->data : nullptr;
+     if (K && V && V != K) {
+--- a/ggml/src/ggml-cuda/fattn.cuh
++++ b/ggml/src/ggml-cuda/fattn.cuh
+@@ -5,3 +5,7 @@
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
++
++bool ggml_cuda_htrc_consume_dirty();
++bool ggml_cuda_is_elastic_kv(ggml_backend_buffer_t buffer, int device);
++void ggml_cuda_htrc_release_kv(int device, const void * base, size_t bytes);
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,3 +1,13 @@
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++#include "elastic-kv-policy.h"
+ #include "ggml-cuda.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+@@ -774,11 +784,71 @@
+ 
+ // cuda buffer
+ 
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++struct ggml_cuda_elastic_va {
++    struct run { CUdeviceptr ptr; size_t len; CUmemGenericAllocationHandle handle; bool host; };
++    CUdeviceptr base = 0;
++    size_t bytes = 0, gran = 0;
++    int physical = 0;
++    std::vector<run> runs;
++    size_t initial_run_count = 0;
++    size_t host_limit = 0, device_limit = SIZE_MAX;
++
++    static bool read_limit(const char * key, size_t & bytes) {
++        const char * v = std::getenv(key);
++        if (!v) return true;
++        if (!*v) return false;
++        size_t n = 0;
++        for (; *v; ++v) {
++            if (*v < '0' || *v > '9' || n > ((SIZE_MAX >> 20) - (*v - '0')) / 10) return false;
++            n = n * 10 + (*v - '0');
++        }
++        bytes = n << 20;
++        return true;
++    }
++
++    CUmemAllocationProp host_prop() const {
++        auto p = prop();
++        p.location.type = CU_MEM_LOCATION_TYPE_HOST;
++        p.location.id = 0;
++        return p;
++    }
++    std::vector<uint8_t> present;
++    ggml_elastic_kv::dirty_journal journal;
++    std::mutex journal_mu;
++
++    static void unmap(const run & r) {
++        CU_CHECK(cuMemUnmap(r.ptr, r.len));
++        CU_CHECK(cuMemRelease(r.handle));
++    }
++
++    ~ggml_cuda_elastic_va() {
++        for (const auto & r : runs) {
++            unmap(r);
++        }
++        if (base) {
++            CU_CHECK(cuMemAddressFree(base, bytes));
++        }
++    }
++
++    CUmemAllocationProp prop() const {
++        CUmemAllocationProp p = {};
++        p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++        p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++        p.location.id = physical;
++        return p;
++    }
++};
++#endif
++
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
+     std::string name;
+-    std::function<void()> release; // set by the tiered (VRAM head + host tail) buffer; default cudaFree
++    std::function<void()> release; // custom CUDA virtual buffer; default cudaFree
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    std::unique_ptr<ggml_cuda_elastic_va> elastic;
++#endif
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -786,6 +856,15 @@
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if (elastic) {
++            ggml_cuda_set_device(device);
++            CUDA_CHECK(cudaDeviceSynchronize());
++            ggml_cuda_htrc_release_kv(device, dev_ptr, elastic->bytes);
++            elastic.reset();
++            return;
++        }
++#endif
+         if (release) {
+             release();
+         } else {
+@@ -803,6 +882,18 @@
+     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
+ }
+ 
++bool ggml_cuda_is_elastic_kv(ggml_backend_buffer_t buffer, int device) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (buffer && ggml_backend_buffer_is_cuda(buffer)) {
++        const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(buffer->context);
++        return ctx->device == device && ctx->elastic != nullptr;
++    }
++#else
++    GGML_UNUSED(buffer); GGML_UNUSED(device);
++#endif
++    return false;
++}
++
+ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     return ctx->dev_ptr;
+@@ -815,6 +906,14 @@
+         assert(tensor->view_src->buffer->buft == buffer->buft);
+         return GGML_STATUS_SUCCESS;
+     }
++
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (ctx->elastic) {
++        // The logical tail has no physical backing yet. The allocator will
++        // clear each newly backed range before any graph can see it.
++        return GGML_STATUS_SUCCESS;
++    }
++#endif
+ 
+     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+         // initialize padding to 0 to avoid possible NaN values
+@@ -991,6 +1090,28 @@
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (ctx->elastic) {
++        auto & m = *ctx->elastic;
++        if (value == 0 && m.runs.size() > m.initial_run_count) {
++            // Full reset, not a partial sequence rollback. The VA stays stable;
++            // any new backing will be zeroed by elastic_ensure before it is used.
++            CUDA_CHECK(cudaDeviceSynchronize());
++            ggml_cuda_htrc_release_kv(ctx->device, ctx->dev_ptr, m.bytes);
++            for (size_t i = m.runs.size(); i > m.initial_run_count; --i) {
++                const auto & run = m.runs[i - 1];
++                ggml_cuda_elastic_va::unmap(run);
++                std::fill_n(m.present.begin() + (run.ptr - m.base) / m.gran, run.len / m.gran, 0);
++            }
++            m.runs.resize(m.initial_run_count);
++        }
++        for (const auto & r : m.runs) {
++            CUDA_CHECK(cudaMemsetAsync((void *) r.ptr, value, r.len, cudaStreamPerThread));
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        return;
++    }
++#endif
+     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -1020,12 +1141,15 @@
+     // first vram_frac of every part is backed by VRAM, the rest by pinned host memory mapped into the
+     // same virtual range. vram_frac >= 1 is an ordinary device buffer.
+     double vram_frac = 1.0;
++    bool elastic = false;
+     int    n_parts   = 1;
+     std::string group; // tiered buffers of the same device and group share their staging buffers
+ };
+ 
+ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_type_t buft, size_t size);
+ 
++static ggml_backend_buffer_t ggml_backend_cuda_elastic_alloc(ggml_backend_buffer_type_t buft, size_t size);
++
+ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+     ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+ 
+@@ -1046,6 +1170,9 @@
+ 
+     ggml_cuda_set_device(buft_ctx->device);
+ 
++    if (buft_ctx->elastic && size > 0) {
++        return ggml_backend_cuda_elastic_alloc(buft, size);
++    }
+     if (buft_ctx->vram_frac < 1.0 && size > 0) {
+         return ggml_backend_cuda_tier_alloc(buft, size);
+     }
+@@ -1124,6 +1251,236 @@
+     }
+ 
+     return &ggml_backend_cuda_buffer_types[device];
++}
++
++// Reserve stable device addresses for the full logical KV tensors. No physical
++// allocation is made here: only elastic_ensure may back ranges.
++static ggml_backend_buffer_t ggml_backend_cuda_elastic_alloc(ggml_backend_buffer_type_t buft, size_t size) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    auto * ty = static_cast<ggml_backend_cuda_buffer_type_context *>(buft->context);
++    auto mem = std::make_unique<ggml_cuda_elastic_va>();
++    mem->physical = ggml_cuda_get_physical_device(ty->device);
++    static std::atomic<uint64_t> next_identity{1};
++    mem->journal.identity = next_identity.fetch_add(1, std::memory_order_relaxed);
++    const auto prop = mem->prop();
++    if (cuMemGetAllocationGranularity(&mem->gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
++            mem->gran == 0 || size > SIZE_MAX - (mem->gran - 1)) {
++        return nullptr;
++    }
++    if (!mem->read_limit("LLAMA_KV_ELASTIC_HOST_MIB", mem->host_limit) ||
++        !mem->read_limit("LLAMA_KV_ELASTIC_DEVICE_MIB", mem->device_limit)) {
++        GGML_LOG_ERROR("%s: invalid elastic KV memory limit\n", __func__);
++        return nullptr;
++    }
++    if (mem->host_limit) {
++        const auto host = mem->host_prop();
++        size_t gran = 0;
++        if (cuMemGetAllocationGranularity(&gran, &host, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
++            !gran || mem->gran % gran != 0) {
++            GGML_LOG_ERROR("%s: incompatible host VMM granularity\n", __func__);
++            return nullptr;
++        }
++    }
++    mem->bytes = ((size + mem->gran - 1) / mem->gran) * mem->gran;
++    mem->present.resize(mem->bytes / mem->gran, 0);
++    if (cuMemAddressReserve(&mem->base, mem->bytes, mem->gran, 0, 0) != CUDA_SUCCESS) {
++        return nullptr;
++    }
++    auto * ctx = new ggml_backend_cuda_buffer_context(ty->device, (void *) mem->base);
++    ctx->elastic = std::move(mem);
++    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++#else
++    GGML_UNUSED(buft); GGML_UNUSED(size);
++    return nullptr;
++#endif
++}
++
++static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_buffer_type(int device) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || !ggml_cuda_info().devices[device].vmm) {
++        return nullptr;
++    }
++    static std::mutex mu;
++    static std::map<int, ggml_backend_buffer_type> buffers;
++    std::lock_guard<std::mutex> guard(mu);
++    auto it = buffers.find(device);
++    if (it == buffers.end()) {
++        auto * ctx = new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device) + "_elastic_kv"};
++        ctx->elastic = true;
++        it = buffers.emplace(device, ggml_backend_buffer_type{
++                ggml_backend_cuda_buffer_type_interface,
++                ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device), ctx}).first;
++    }
++    return &it->second;
++#else
++    GGML_UNUSED(device);
++    return nullptr;
++#endif
++}
++
++static bool ggml_backend_cuda_elastic_ensure(ggml_backend_buffer_t buffer, ggml_context * tensors, size_t rows) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(buffer->context);
++    auto & m = *ctx->elastic;
++    auto needed = m.present;
++    for (auto * t = ggml_get_first_tensor(tensors); t; t = ggml_get_next_tensor(tensors, t)) {
++        if (t->view_src) {
++            continue;
++        }
++        if (t->buffer != buffer || t->ne[2] != 1 || t->ne[3] != 1 || t->nb[1] == 0 ||
++            rows > (size_t)t->ne[1] || rows > SIZE_MAX/t->nb[1]) {
++            return false;
++        }
++        const auto off = (CUdeviceptr)t->data - m.base;
++        size_t count = rows*t->nb[1];
++        if (rows == (size_t)t->ne[1]) {
++            count = ggml_backend_buft_get_alloc_size(buffer->buft, t);
++        }
++        if (off > buffer->size || count > buffer->size - off) {
++            return false;
++        }
++        const size_t limit = (off + count + m.gran - 1) / m.gran;
++        for (size_t i = off / m.gran; i < limit; ++i) {
++            needed[i] = 1;
++        }
++    }
++
++    const size_t before = std::count(m.present.begin(), m.present.end(), 1);
++    const size_t after  = std::count(needed.begin(), needed.end(), 1);
++    if (after == before) {
++        return true;
++    }
++    ggml_cuda_set_device(ctx->device);
++    if (cudaDeviceSynchronize() != cudaSuccess) {
++        return false;
++    }
++    size_t free = 0, total = 0;
++    constexpr size_t headroom = 768ull * 1024 * 1024;
++    if (cudaMemGetInfo(&free, &total) != cudaSuccess) return false;
++    size_t host_used = 0;
++    for (const auto & r : m.runs) if (r.host) host_used += r.len;
++    const size_t gpu_used = before * m.gran - host_used;
++    const size_t available = free > headroom ? free - headroom : 0;
++    const size_t cap = m.device_limit > gpu_used ? m.device_limit - gpu_used : 0;
++    const size_t gpu_pages = std::min(after - before, std::min(available, cap) / m.gran);
++    const size_t host_delta = (after - before - gpu_pages) * m.gran;
++    if (host_delta > m.host_limit - host_used || (!m.host_limit && free < headroom)) {
++        GGML_LOG_WARN("%s: elastic KV budget exceeded at %zu rows (host required %.1f MiB)\n",
++                      __func__, rows, (host_used + host_delta)/1048576.0);
++        return false;
++    }
++#if defined(_WIN32)
++    if (host_delta) {
++        MEMORYSTATUSEX status = {};
++        status.dwLength = sizeof(status);
++        constexpr size_t reserve = 2048ull << 20;
++        if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys < host_delta + reserve ||
++                status.ullAvailPageFile < host_delta + reserve) {
++            GGML_LOG_WARN("%s: insufficient free RAM or commit for elastic KV\n", __func__);
++            return false;
++        }
++    }
++#endif
++    size_t remaining_gpu = gpu_pages;
++
++    CUmemAccessDesc access = {};
++    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    access.location.id = m.physical;
++    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++    std::vector<ggml_cuda_elastic_va::run> staged;
++    // Reserve all host bookkeeping before mapping, so a vector allocation
++    // failure cannot leave a partially published device range.
++    staged.reserve(after - before);
++    m.runs.reserve(m.runs.size() + after - before);
++    bool ok = true;
++    for (size_t i = 0; i < needed.size();) {
++        if (!needed[i] || m.present[i]) {
++            ++i;
++            continue;
++        }
++        const size_t start = i++;
++        const bool host = remaining_gpu == 0;
++        const auto prop = host ? m.host_prop() : m.prop();
++        while (i < needed.size() && needed[i] && !m.present[i] && (host || i - start < remaining_gpu)) {
++            ++i;
++        }
++        const auto address = m.base + start * m.gran;
++        const auto bytes = (i - start) * m.gran;
++        CUmemGenericAllocationHandle h;
++        if (cuMemCreate(&h, bytes, &prop, 0) != CUDA_SUCCESS) {
++            ok = false;
++            break;
++        }
++        if (cuMemMap(address, bytes, 0, h, 0) != CUDA_SUCCESS) {
++            CU_CHECK(cuMemRelease(h));
++            ok = false;
++            break;
++        }
++        if (!host) remaining_gpu -= i - start;
++        staged.push_back({address, bytes, h, host});
++        if (cuMemSetAccess(address, bytes, &access, 1) != CUDA_SUCCESS ||
++                cudaMemsetAsync((void *)address, 0, bytes, cudaStreamPerThread) != cudaSuccess) {
++            ok = false;
++            break;
++        }
++    }
++    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
++        ok = false;
++    }
++    if (!ok) {
++        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
++            ggml_cuda_elastic_va::unmap(*it);
++        }
++        GGML_LOG_WARN("%s: mapping failed; keeping previous KV pages\n", __func__);
++        return false;
++    }
++    m.runs.insert(m.runs.end(), staged.begin(), staged.end());
++    if (before == 0) {
++        m.initial_run_count = m.runs.size();
++    }
++    m.present.swap(needed);
++    if (host_delta) {
++        GGML_LOG_INFO("%s: elastic KV device=%.1f MiB host=%.1f MiB\n", __func__,
++                      (gpu_used + gpu_pages*m.gran)/1048576.0, (host_used + host_delta)/1048576.0);
++    }
++    GGML_LOG_INFO("%s: KV backing %.1f MiB of %.1f MiB virtual, requested rows=%zu\n",
++                  __func__, after*m.gran/1048576.0, m.bytes/1048576.0, rows);
++    return true;
++#else
++    GGML_UNUSED(buffer); GGML_UNUSED(tensors); GGML_UNUSED(rows);
++    return false;
++#endif
++}
++
++static void ggml_backend_cuda_elastic_changed(ggml_backend_buffer_t buffer, uint32_t first_row) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    auto & m = *static_cast<ggml_backend_cuda_buffer_context *>(buffer->context)->elastic;
++    std::lock_guard<std::mutex> lock(m.journal_mu);
++    m.journal.note(first_row);
++#else
++    GGML_UNUSED(buffer); GGML_UNUSED(first_row);
++#endif
++}
++
++// Read the earliest changed KV row since a layer last updated its summaries.
++// An expired journal or a different buffer identity fails closed to row zero.
++bool ggml_cuda_elastic_changes(const ggml_tensor * k, uint64_t & identity, uint64_t & revision, uint32_t & first_row) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (!k->buffer || !ggml_backend_buffer_is_cuda(k->buffer)) {
++        return false;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(k->buffer->context);
++    if (!ctx->elastic) {
++        return false;
++    }
++    auto & m = *ctx->elastic;
++    std::lock_guard<std::mutex> lock(m.journal_mu);
++    first_row = m.journal.changes(identity, revision);
++    return true;
++#else
++    GGML_UNUSED(k); GGML_UNUSED(identity); GGML_UNUSED(revision); GGML_UNUSED(first_row);
++    return false;
++#endif
+ }
+ 
+ // Tiered device buffer: one contiguous device virtual range whose pages are backed partly by VRAM and
+@@ -7664,7 +8021,7 @@
+         // the same nodes: skip the scan of the nodes
+         const bool graph_compatible = (cgraph->uid != 0 && cgraph->uid == graph->uid) || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
++            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph) || ggml_cuda_htrc_consume_dirty();
+ 
+             if (!graph->warmup_complete) {
+                 // Warmup: need at least 2 calls with no property change on the 2nd call
+@@ -9065,6 +9422,19 @@
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_elastic_buffer_type") == 0) {
++        return (void *)ggml_backend_cuda_elastic_buffer_type;
++    }
++    if (strcmp(name, "ggml_cuda_live_htrc") == 0) {
++        extern void ggml_cuda_live_htrc(bool);
++        return (void *) ggml_cuda_live_htrc;
++    }
++    if (strcmp(name, "ggml_backend_cuda_elastic_changed") == 0) {
++        return (void *)ggml_backend_cuda_elastic_changed;
++    }
++    if (strcmp(name, "ggml_backend_cuda_elastic_ensure") == 0) {
++        return (void *)ggml_backend_cuda_elastic_ensure;
++    }
+     if (strcmp(name, "ggml_backend_cuda_tier_buffer_type") == 0) {
+         return (void *)ggml_backend_cuda_tier_buffer_type;
+     }
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5602,7 +5602,11 @@
+     GGML_ASSERT(q->ne[3] == v->ne[3]);
+ 
+     if (mask) {
+-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
++        // I32 carries an exclusive physical KV cutoff per query, not additive biases.
++        GGML_ASSERT(mask->type == GGML_TYPE_F16 ||
++                (mask->type == GGML_TYPE_I32 && mask->ne[0] == 1 &&
++                 mask->ne[1] == q->ne[1] && mask->ne[2] == 1 &&
++                 mask->ne[3] == 1 && q->ne[3] == 1 && max_bias == 0.0f));
+         GGML_ASSERT(ggml_is_contiguous(mask));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+ 
+--- /dev/null
++++ b/src/llama-causal-prefix-mask.h
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++// Exact encoding for an ordinary causal row with a single visible prefix.
++// The remaining rows (holes, other sequences, windows, ALiBi, M-RoPE) must
++// use the original dense mask, not this representation.
++namespace llama_causal_prefix {
++using cutoff = std::uint32_t;
++
++template<class KeyPosition>
++bool ordered(cutoff used, KeyPosition key) {
++    for (cutoff j = 1; j < used; ++j) {
++        if (key(j - 1) > key(j)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++template<class KeyPosition, class Position>
++cutoff encode_row(cutoff used, cutoff kv_width, KeyPosition key, Position query) {
++    cutoff lo = 0;
++    cutoff hi = std::min(used, kv_width);
++    while (lo < hi) {
++        const cutoff mid = lo + (hi - lo) / 2;
++        if (key(mid) <= query) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    return lo;
++}
++
++template<class T>
++void expand_row(T * dst, cutoff length, cutoff keep, T visible, T hidden) {
++    std::fill_n(dst, keep, visible);
++    std::fill_n(dst + keep, length - keep, hidden);
++}
++} // namespace llama_causal_prefix
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -57,6 +57,10 @@
+     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+ 
+     bool res = true;
++
++    if (kq_mask->type == GGML_TYPE_I32) {
++        return kq_mask->ne[1] == n_tokens && mctx->can_prefix_gpu_mask(ubatch, cparams.causal_attn);
++    }
+ 
+     res &= (kq_mask->ne[0] == n_kv);
+     res &= (kq_mask->ne[1] == n_tokens/n_stream);
+@@ -1290,6 +1294,8 @@
+     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+ 
++    res &= inp_attn->self_kq_mask->type != GGML_TYPE_I32 ||
++            inp_attn->prefix_gpu_mask_n_kv == mctx->get_attn()->get_n_kv();
+     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
+ 
+     res &= inp_rs->can_reuse_rs(mctx->get_recr(), params);
+@@ -3291,7 +3297,8 @@
+      const llama_ubatch & ubatch,
+     const llama_hparams & hparams,
+     const llama_cparams & cparams,
+-    const llama_kv_cache_context * mctx_cur) {
++    const llama_kv_cache_context * mctx_cur,
++    bool allow_prefix_gpu_mask = false) {
+ 
+     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
+ 
+@@ -3301,7 +3308,25 @@
+         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
+         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
+ 
+-        inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++        const char * compact = getenv("LLAMA_CUDA_PREFIX_MASK");
++        bool geometry = true;
++        for (uint32_t il = 0; allow_prefix_gpu_mask && il < hparams.n_layer(); ++il) {
++            if (!hparams.is_recr(il)) {
++                geometry &= hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256 &&
++                    hparams.n_head_kv(il) == 4 && hparams.n_head(il) == 24;
++            }
++        }
++        if (allow_prefix_gpu_mask && compact && std::strcmp(compact, "1") == 0 &&
++            geometry && cparams.n_seq_max == 1 && cparams.flash_attn && cparams.offload_kqv &&
++            mctx_cur->type_k() == GGML_TYPE_Q8_0 && mctx_cur->type_v() == GGML_TYPE_Q4_0 &&
++            mctx_cur->can_prefix_gpu_mask(ubatch, cparams.causal_attn)) {
++            inp->self_kq_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, ubatch.n_tokens);
++            ggml_set_input(inp->self_kq_mask);
++            ggml_set_name(inp->self_kq_mask, "attn_inp_kq_cutoff");
++            inp->prefix_gpu_mask_n_kv = mctx_cur->get_n_kv();
++        } else {
++            inp->self_kq_mask = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
++        }
+         inp->self_kq_mask_cnv = inp->self_kq_mask;
+     }
+ 
+@@ -4209,7 +4234,8 @@
+     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
+ 
+     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
+-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
++    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(),
++            arch == LLM_ARCH_QWEN35);
+ 
+     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
+ 
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -404,6 +404,7 @@
+ 
+ class llm_graph_input_attn_kv : public llm_graph_input_i {
+ public:
++    uint32_t prefix_gpu_mask_n_kv = 0;
+     llm_graph_input_attn_kv(
+             const llama_hparams & hparams,
+             const llama_cparams & cparams,
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-kv-cache.h"
++#include "llama-causal-prefix-mask.h"
+ 
+ #include "gguf.h"
+ #include "llama-impl.h"
+@@ -11,6 +12,7 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
+ #include <limits>
+ #include <map>
+ #include <set>
+@@ -101,6 +103,17 @@
+             kv_size = size_other;
+         }
+     }
++
++    const char * elastic_requested = std::getenv("LLAMA_KV_ELASTIC");
++    const bool use_elastic = elastic_requested && std::strcmp(elastic_requested, "1") == 0 && !hparams.no_alloc;
++    if (use_elastic && (model.arch != LLM_ARCH_QWEN35 || !offload || v_trans || n_seq_max != 1 ||
++                        n_stream != 1 || other || n_kv_vram_cells != 0 || swa_type != LLAMA_SWA_TYPE_NONE)) {
++        throw std::runtime_error("elastic KV requires Qwen35, one sequence, CUDA offload and flash attention; no host KV");
++    }
++    if (use_elastic && !std::getenv("GGML_CUDA_DISABLE_GRAPHS")) {
++        throw std::runtime_error("elastic KV prototype requires GGML_CUDA_DISABLE_GRAPHS=1");
++    }
++    ggml_backend_dev_t elastic_device = nullptr;
+ 
+     GGML_ASSERT(kv_size % n_pad == 0);
+ 
+@@ -256,6 +269,25 @@
+             buft = ggml_backend_dev_buffer_type(dev);
+ 
+             dev_name = ggml_backend_dev_name(dev);
++            if (use_elastic) {
++                using elastic_type_fn = ggml_backend_buffer_type_t (*)(int);
++                const auto reg = ggml_backend_dev_backend_reg(dev);
++                const auto fn = reg ? reinterpret_cast<elastic_type_fn>(
++                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_buffer_type")) : nullptr;
++                if (!fn || !dev_name || std::strncmp(dev_name, "CUDA", 4) != 0 ||
++                        (elastic_device && elastic_device != dev)) {
++                    throw std::runtime_error("elastic KV requires one CUDA VMM device for every attention layer");
++                }
++                elastic_device = dev;
++                buft = fn(std::atoi(dev_name + 4));
++                elastic_ensure = reinterpret_cast<elastic_ensure_fn>(
++                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_ensure"));
++                elastic_changed = reinterpret_cast<elastic_changed_fn>(
++                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_changed"));
++                if (!buft || !elastic_ensure || !elastic_changed) {
++                    throw std::runtime_error("CUDA device does not expose elastic KV support");
++                }
++            }
+ 
+             // n_kv_vram_cells = N: tiered KV. Cells [0, N) of this layer's K and V stay in VRAM, cells
+             // [N, kv_size) live in pinned system RAM mapped into the same device range (CUDA VMM), so the
+@@ -380,6 +412,10 @@
+         ctxs_bufs.emplace_back(std::move(ctx), buf);
+     }
+ 
++    if (use_elastic && (!elastic_ensure || ctxs_bufs.size() != 1 || !elastic_ensure_rows(std::min(kv_size, std::max(256u, n_pad))))) {
++        throw std::runtime_error("failed to map initial elastic KV rows");
++    }
++
+     if (n_kv_vram_cells > 0) {
+         if (n_tier_layers > 0) {
+             LLAMA_LOG_INFO("%s: tiered KV: cells [0, %u) in VRAM, [%u, %u) in host memory (%u of %u layers)\n",
+@@ -484,7 +520,9 @@
+ 
+         // ARC-LAB: keep them on the cache's device too (one buffer type only, and not host memory)
+         if ((llama_sync_trim() & 2) && ctxs_bufs.size() == 1 && !hparams.no_alloc) {
+-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ctxs_bufs[0].second.get());
++            // Rotation constants are not KV rows and must be fully backed.
++            ggml_backend_buffer_type_t buft = elastic_device ? ggml_backend_dev_buffer_type(elastic_device)
++                    : ggml_backend_buffer_get_type(ctxs_bufs[0].second.get());
+             if (!ggml_backend_buft_is_host(buft)) {
+                 ggml_init_params params = {
+                     /* .mem_size   = */ attn_rot_hadamard.size()*ggml_tensor_overhead(),
+@@ -515,6 +553,7 @@
+ }
+ 
+ void llama_kv_cache::clear(bool data) {
++    elastic_mark_changed(0);
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         v_cells[s].reset();
+         v_heads[s] = 0;
+@@ -566,6 +605,9 @@
+         // If we freed up a slot, set head to it so searching can start there.
+         if (new_head != cells.size() && new_head < head) {
+             head = new_head;
++        }
++        if (new_head != cells.size()) {
++            elastic_mark_changed(new_head);
+         }
+     } else {
+         // match any sequence
+@@ -588,6 +630,9 @@
+             }
+ 
+             // If we freed up a slot, set head to it so searching can start there.
++            if (new_head != cells.size()) {
++                elastic_mark_changed(new_head);
++            }
+             if (new_head != cells.size() && new_head < head) {
+                 head = new_head;
+             }
+@@ -690,6 +735,10 @@
+ }
+ 
+ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
++    // Retaining the only user sequence cannot alter any of its visibility.
++    if (seq_id != 0) {
++        elastic_mark_changed(0);
++    }
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -717,6 +766,7 @@
+ }
+ 
+ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
++    elastic_mark_changed(0);
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -767,6 +817,7 @@
+ }
+ 
+ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
++    elastic_mark_changed(0);
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+@@ -915,6 +966,27 @@
+     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+ }
+ 
++void llama_kv_cache::elastic_mark_changed(uint32_t row) {
++    if (elastic_changed && !ctxs_bufs.empty()) {
++        elastic_changed(ctxs_bufs.front().second.get(), row);
++    }
++}
++
++static constexpr uint64_t elastic_kv_cluster = 2048;
++
++bool llama_kv_cache::elastic_ensure_rows(uint32_t rows) {
++    if (!elastic_ensure || rows == 0) {
++        return true;
++    }
++    GGML_ASSERT(ctxs_bufs.size() == 1);
++    // Grow in bounded clusters so ordinary decoding does not call the driver
++    // for every token. Do not commit more than the logical cache limit.
++    const uint32_t backed = std::min<uint64_t>(get_size(),
++            (static_cast<uint64_t>(rows) + elastic_kv_cluster - 1) / elastic_kv_cluster * elastic_kv_cluster);
++    const auto & [ctx, buf] = ctxs_bufs.front();
++    return elastic_ensure(buf.get(), ctx.get(), backed);
++}
++
+ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+     llama_kv_cache::slot_info_vec_t res;
+ 
+@@ -930,6 +1002,7 @@
+     std::vector<state_t> states;
+ 
+     bool success = true;
++    uint32_t high_water = 0;
+ 
+     for (const auto & ubatch : ubatches) {
+         // only find a suitable slot for the ubatch. don't modify the cells yet
+@@ -957,6 +1030,9 @@
+ 
+         // now emplace the ubatch
+         apply_ubatch(sinfo_new, ubatch);
++        if (elastic_ensure) {
++            high_water = std::max(high_water, get_n_kv(sinfo_new));
++        }
+     }
+ 
+     GGML_ASSERT(!states.empty() || !success);
+@@ -974,7 +1050,7 @@
+         }
+     }
+ 
+-    if (!success) {
++    if (!success || !elastic_ensure_rows(high_water)) {
+         return {};
+     }
+ 
+@@ -1356,6 +1432,10 @@
+ }
+ 
+ bool llama_kv_cache::get_can_shift() const {
++    if (elastic_ensure) {
++        // The legacy full-buffer RoPE shift touches the unbacked tail.
++        return false;
++    }
+     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
+     if (model.arch == LLM_ARCH_STEP35) {
+         return false;
+@@ -1956,6 +2036,45 @@
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    // O(1) fast path for single-token, single-sequence contiguous causal decode (avoids 256K scalar cell loop).
++    if constexpr (causal && !swa && !is_2d && !alibi) {
++        if (n_stream == 1 && n_tps == 1 && ubatch->n_tokens == 1) {
++            const llama_seq_id seq_id = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++            const uint32_t n_used = cells.get_used();
++            if (n_used > 0 &&
++                n_used == cells.used_max_p1() &&
++                cells.has_only_seq(seq_id) &&
++                cells.seq_pos_max(seq_id) <= ubatch->pos[0]) {
++                const uint32_t n_keep = std::min<uint32_t>(n_used, static_cast<uint32_t>(n_kv));
++                std::fill_n(data, n_keep, mask_keep);
++                std::fill_n(data + n_keep, static_cast<uint32_t>(n_kv) - n_keep, mask_drop);
++                return;
++            }
++        }
++    }
++
++    // Compact causal row encoder. Until all native FA kernels can consume the
++    // cutoff directly, expand each row losslessly at the existing boundary.
++    if constexpr (causal && !swa && !is_2d && !alibi) {
++        if (n_stream == 1 && n_tps > 1 && ubatch->n_seqs_unq == 1) {
++            const llama_seq_id seq_id = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++            const auto n_used = cells.get_used();
++            const auto key = [&](uint32_t j) { return cells.pos_get(j); };
++            if (n_used == cells.used_max_p1() && cells.has_only_seq(seq_id) &&
++                    llama_causal_prefix::ordered(n_used, key)) {
++                const auto width = static_cast<uint32_t>(n_kv);
++                for (uint32_t q = 0; q < ubatch->n_tokens; ++q) {
++                    const auto cutoff = llama_causal_prefix::encode_row(n_used, width, key, ubatch->pos[q]);
++                    llama_causal_prefix::expand_row(data + static_cast<size_t>(q) * width,
++                                                   width, cutoff, mask_keep, mask_drop);
++                }
++                return;
++            }
++        }
++    }
++
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+@@ -2128,10 +2247,79 @@
+     }
+ }
+ 
++bool llama_kv_cache::can_prefix_gpu_mask(const llama_ubatch & ubatch, bool causal, uint32_t n_kv) const {
++    if (!causal || swa_type != LLAMA_SWA_TYPE_NONE || hparams.f_max_alibi_bias != 0 ||
++        v_cells.size() != 1 || ubatch.n_seqs_unq != 1 || ubatch.n_tokens <= 8 ||
++        !ubatch.pos || !ubatch.seq_id || !ubatch.n_seq_id || ubatch.is_mixed() || !ubatch.token ||
++        n_kv % 256 != 0 || n_kv > INT32_MAX || layers.empty()) {
++        return false;
++    }
++    const auto seq = ubatch.seq_id[0][0];
++    if (seq != 0) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq) {
++            return false;
++        }
++    }
++    const auto & cells = v_cells[0];
++    const uint32_t end = cells.used_max_p1();
++    if (!end || end > n_kv || cells.get_used() != end) {
++        return false; // hole, empty graph reservation, or truncated view
++    }
++    // Strictly increasing positions imply a single possible equal-position
++    // cell; handle its M-RoPE tie exactly when producing each cutoff.
++    for (uint32_t j = 0; j < end; ++j) {
++        if (!cells.seq_has(j, seq) || cells.seq_count(j) != 1 ||
++            (j && cells.pos_get(j) <= cells.pos_get(j - 1))) {
++            return false;
++        }
++    }
++    for (const auto & layer : layers) {
++        const auto * k = layer.k;
++        const auto * v = layer.v;
++        if (!k || !v || !k->buffer || !v->buffer) {
++            return false;
++        }
++        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
++        if (!dev || dev != ggml_backend_buft_get_device(ggml_backend_buffer_get_type(v->buffer)) ||
++            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+     const uint32_t n_tokens = ubatch->n_tokens;
+ 
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++
++    if (dst->type == GGML_TYPE_I32) {
++        GGML_ASSERT(dst->ne[0] == 1 && dst->ne[1] == n_tokens && dst->ne[3] == 1);
++        auto * out = (int32_t *)dst->data;
++        const auto & cells = v_cells[0]; // layout was admitted while building/reusing the graph
++        const uint32_t end = cells.used_max_p1();
++        for (uint32_t q = 0; q < n_tokens; ++q) {
++            uint32_t lo = 0, hi = end;
++            const llama_pos pos = ubatch->pos[q];
++            while (lo < hi) {
++                const auto mid = lo + (hi - lo)/2;
++                if (cells.pos_get(mid) <= pos) {
++                    lo = mid + 1;
++                } else {
++                    hi = mid;
++                }
++            }
++            if (ubatch->is_pos_2d() && lo && cells.pos_get(lo - 1) == pos &&
++                cells.ext_get(lo - 1).is_2d_gt(ubatch->pos[q + n_tokens*2], ubatch->pos[q + n_tokens])) {
++                --lo;
++            }
++            out[q] = static_cast<int32_t>(lo);
++        }
++        return;
++    }
+ 
+     const int64_t n_kv     = dst->ne[0];
+     const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
+@@ -2540,6 +2728,7 @@
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+ 
++    elastic_mark_changed(0);
+     if (sinfos_out) {
+         sinfos_out->assign(n_stream, slot_info{});
+     }
+@@ -2576,17 +2765,17 @@
+ 
+         slot_info sinfo;
+ 
+-        bool res = true;
+-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+-
++        bool res = false;
++        bool clear_data = !elastic_ensure;
+         try {
+-            res = res && state_read_data(io, strm, cell_count, sinfo);
++            res = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr) &&
++                  state_read_data(io, strm, cell_count, sinfo, clear_data);
+         } catch (...) {
+             res = false;
+         }
+ 
+         if (!res) {
+-            state_clear(seq_id, strm, sinfo);
++            state_clear(seq_id, strm, sinfo, clear_data);
+             throw std::runtime_error("failed to restore kv cache");
+         }
+ 
+@@ -2908,8 +3097,17 @@
+     return true;
+ }
+ 
+-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
++bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool & clear_data) {
+     auto & cells = v_cells[strm];
++    if (elastic_ensure && cell_count > 0) {
++        const auto & indices = sinfo.idxs[0];
++        if (indices.size() != cell_count ||
++            !elastic_ensure_rows(*std::max_element(indices.begin(), indices.end()) + 1)) {
++            return false;
++        }
++        // Failure cleanup may write only after these ranges are backed.
++        clear_data = true;
++    }
+ 
+     // batch the scatter reads per contiguous run of destination indices
+     // from inclusive, to exclusive - same convention as cell_ranges_t
+@@ -3079,6 +3277,7 @@
+ }
+ 
+ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
++    elastic_mark_changed(0);
+     if (seq_id == -1) {
+         clear(true);
+         return;
+@@ -3107,7 +3306,8 @@
+ }
+ 
+ // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
+-void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
++void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo, bool clear_data) {
++    elastic_mark_changed(0);
+     if (seq_id == -1) {
+         clear(true);
+         return;
+@@ -3115,8 +3315,9 @@
+ 
+     seq_rm(seq_id, -1, -1);
+ 
+-    // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
+-    if (sinfo.empty() || sinfo.size() == 0) {
++    // Zero restored data only if its storage was admitted. Metadata-only rollback
++    // must not touch virtual rows that have never been mapped.
++    if (!clear_data || sinfo.empty() || sinfo.size() == 0) {
+         return;
+     }
+ 
+@@ -3193,6 +3394,13 @@
+ llama_kv_cache_context::llama_kv_cache_context(
+         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+     n_kv = kv->get_size();
++    if (kv->elastic_ensure) {
++        // This constructor is used to reserve graph buffers, not to run a real
++        // batch. Reserve the initial span; later graphs use their actual n_kv
++        // and the backend scheduler grows the workspace if necessary.
++        const uint64_t initial = std::max(256u, kv->n_pad);
++        n_kv = std::min<uint64_t>(n_kv, (initial + elastic_kv_cluster - 1) / elastic_kv_cluster * elastic_kv_cluster);
++    }
+ 
+     const uint32_t n_stream = kv->get_n_stream();
+ 
+@@ -3245,6 +3453,12 @@
+         return true;
+     }
+ 
++    if (kv->elastic_changed) {
++        const auto & indices = sinfos[i_cur].idxs[0];
++        if (!indices.empty()) {
++            kv->elastic_mark_changed(*std::min_element(indices.begin(), indices.end()));
++        }
++    }
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+     n_kv = kv->get_n_kv(sinfos[i_cur]);
+ 
+@@ -3261,6 +3475,10 @@
+     return ubatches[i_cur];
+ }
+ 
++bool llama_kv_cache_context::can_prefix_gpu_mask(const llama_ubatch & ubatch, bool causal) const {
++    return !ubatches.empty() && kv->can_prefix_gpu_mask(ubatch, causal, n_kv);
++}
++
+ uint32_t llama_kv_cache_context::get_n_kv() const {
+     return n_kv;
+ }
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -257,6 +257,7 @@
+ 
+     void set_input_k_shift(ggml_tensor * dst) const;
+ 
++    bool can_prefix_gpu_mask(const llama_ubatch & ubatch, bool causal, uint32_t n_kv) const;
+     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+@@ -275,6 +276,7 @@
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
+ private:
++    friend class llama_kv_cache_context;
+     const llama_model & model;
+     const llama_hparams & hparams;
+ 
+@@ -327,6 +329,14 @@
+ 
+     // ggml contexts for the KV cache along with the allocated backend buffers:
+     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
++
++    // Experimental device-only elastic backing, one context buffer per cache.
++    using elastic_ensure_fn = bool (*)(ggml_backend_buffer_t, ggml_context *, size_t);
++    elastic_ensure_fn elastic_ensure = nullptr;
++    bool elastic_ensure_rows(uint32_t rows);
++    using elastic_changed_fn = void (*)(ggml_backend_buffer_t, uint32_t);
++    elastic_changed_fn elastic_changed = nullptr;
++    void elastic_mark_changed(uint32_t first_row);
+ 
+     // tiered KV: cells [0, tier_cells) of a layer in a tiered buffer are in VRAM, the other cells are in host memory
+     uint32_t tier_cells = 0;
+@@ -395,9 +405,9 @@
+ 
+     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
+     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+-    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+-
+-    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
++    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool & clear_data);
++
++    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo, bool clear_data = true);
+ };
+ 
+ class llama_kv_cache_context : public llama_memory_context_i {
+@@ -443,6 +453,7 @@
+     //
+ 
+     uint32_t get_n_kv() const;
++    bool can_prefix_gpu_mask(const llama_ubatch & ubatch, bool causal) const;
+ 
+     // ARC-LAB: chained MTP drafts. KV length a decode of only the first n_rows of this ubatch would see, and views
+     // of the cache with an explicit length (the same views get_k / get_v return for that length)
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -392,6 +392,18 @@
+         }
+ 
+         return seq_pos[seq_id].rbegin()->first;
++    }
++
++    bool has_only_seq(llama_seq_id seq_id) const {
++        if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || seq_pos[seq_id].empty()) {
++            return false;
++        }
++        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
++            if (s != seq_id && !seq_pos[s].empty()) {
++                return false;
++            }
++        }
++        return true;
+     }
+ 
+     // note: call only if the cell is not empty
+--- /dev/null
++++ b/tests/test-causal-prefix-mask.cpp
+@@ -0,0 +1,29 @@
++#include "../src/llama-causal-prefix-mask.h"
++#include <cassert>
++#include <cstdint>
++#include <random>
++#include <vector>
++
++int main() {
++    using namespace llama_causal_prefix;
++    const int unordered[] = {0, 4, 2};
++    assert(!ordered(3, [&](cutoff j) { return unordered[j]; }));
++    std::mt19937 rng(19);
++    for (unsigned trial = 0; trial < 500; ++trial) {
++        const unsigned used = rng() % 500;
++        const unsigned width = 1 + rng() % 550;
++        std::vector<int> keys(used);
++        int p = -8;
++        for (auto & k : keys) { p += static_cast<int>(rng() % 4); k = p; }
++        const auto key = [&](cutoff j) { return keys[j]; };
++        assert(ordered(used, key));
++        for (int query : {-100, -8, 0, 40, 300, 2000}) {
++            const auto keep = encode_row(used, width, key, query);
++            std::vector<std::uint16_t> out(width, 0);
++            expand_row(out.data(), width, keep, std::uint16_t{0}, std::uint16_t{0xfc00});
++            for (cutoff j = 0; j < width; ++j) {
++                assert(out[j] == ((j < used && keys[j] <= query) ? 0 : 0xfc00));
++            }
++        }
++    }
++}
+--- /dev/null
++++ b/tests/test-elastic-kv-policy.cpp
+@@ -0,0 +1,32 @@
++#include "../ggml/src/ggml-cuda/elastic-kv-policy.h"
++#include <cassert>
++
++using namespace ggml_elastic_kv;
++
++int main() {
++    dirty_journal journal;
++    journal.identity = 42;
++    uint64_t identity = 0, revision = 0;
++    assert(journal.changes(identity, revision) == 0);
++    assert(journal.changes(identity, revision) == clean);
++    journal.note(4096);
++    journal.note(4114);
++    assert(journal.changes(identity, revision) == 4096);
++    assert(first_changed_page(4096, 8192, 4096, 32) == 128);
++    // Extending capacity through a partial leaf refreshes that leaf, not its prefix.
++    assert(first_changed_page(4100, 8192, 4100, 32) == 128);
++    assert(first_changed_page(8192, 8192, clean, 32) == 256);
++    // Speculative rejection rewrites only the affected suffix.
++    journal.note(8131);
++    journal.note(8100);
++    assert(first_changed_page(8192, 8192, journal.changes(identity, revision), 32) == 253);
++    journal.note(0);
++    assert(journal.changes(identity, revision) == 0);
++    for (int i = 0; i < 65; ++i) {
++        journal.note(9000 + i);
++    }
++    assert(journal.changes(identity, revision) == 0);
++    assert(journal.changes(identity, revision) == clean);
++    journal.identity = 43;
++    assert(journal.changes(identity, revision) == 0);
++}
+--- /dev/null
++++ b/tests/test-mtp-adaptive-policy.cpp
+@@ -0,0 +1,21 @@
++#include "../tools/server/server-mtp-adaptive.h"
++#include <cassert>
++int main() {
++    server_mtp_adaptive m;
++    m.setup(8,1);
++    assert(m.pick(100)==4 && m.pick(1)==1);
++    for (int i=0;i<4;i++) {m.started_us=1; m.record(4,800);}
++    assert(m.pick(100)==2);
++    for (int i=0;i<4;i++) {m.started_us=1; m.record(3,300);}
++    assert(m.pick(100)==8);
++    for (int i=0;i<4;i++) {m.started_us=1; m.record(7,1800);}
++    assert(m.pick(100)==2); // largest acceptance is not the fastest
++    for (int i=0;i<36;i++) {m.started_us=1; m.record(3,300);}
++    assert(m.completed==0 && m.pick(100)==2);
++    server_mtp_adaptive capped;
++    capped.setup(3,1);
++    assert(capped.n_arms==2 && capped.pick(100)==3);
++    server_mtp_adaptive no_range;
++    no_range.setup(2,2);
++    assert(no_range.n_arms==1);
++}
+--- /dev/null
++++ b/tests/test-prefix-gpu-mask.cpp
+@@ -0,0 +1,110 @@
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++struct result {
++    std::vector<float> output;
++    size_t mask_bytes;
++    size_t ctx_bytes;
++};
++
++static result run(ggml_backend_t backend, bool compact, int n_q, int n_kv, int prefix) {
++    constexpr int d = 256, nkv_heads = 4, nq_heads = 24;
++    auto * ctx = ggml_init({256 * 1024, nullptr, true});
++    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, n_q, nq_heads);
++    auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, d, n_kv, nkv_heads);
++    auto * v = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, d, n_kv, nkv_heads);
++    auto * m = ggml_new_tensor_2d(ctx, compact ? GGML_TYPE_I32 : GGML_TYPE_F16, compact ? 1 : n_kv, n_q);
++    auto * a = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/16, 0, 0);
++    ggml_prec_set_acc(a, GGML_PREC_F32);
++    if (!ggml_backend_supports_op(backend, a)) {
++        throw std::runtime_error("backend does not support the actual tested attention operation");
++    }
++    auto * graph = ggml_new_graph_custom(ctx, 64, false);
++    ggml_build_forward_expand(graph, a);
++    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        throw std::runtime_error("attention allocation failed");
++    }
++
++    std::vector<float> f(std::max({ggml_nelements(q), ggml_nelements(k), ggml_nelements(v)}));
++    for (int64_t i = 0; i < ggml_nelements(q); ++i) {
++        f[i] = std::sin(float(i % 997)*0.043f);
++    }
++    ggml_backend_tensor_set(q, f.data(), 0, ggml_nbytes(q));
++    for (auto * tensor : {k, v}) {
++        for (int64_t i = 0; i < ggml_nelements(tensor); ++i) {
++            // Hidden padded rows deliberately have much larger values.
++            const int row = (i/d) % n_kv;
++            f[i] = std::cos(float(i % 991)*0.051f) + (row >= prefix + n_q ? 35.f : 0.f);
++        }
++        std::vector<uint8_t> bytes(ggml_nbytes(tensor));
++        ggml_quantize_chunk(tensor->type, f.data(), bytes.data(), 0, ggml_nrows(tensor), d, nullptr);
++        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
++    }
++    std::vector<int32_t> cutoffs(n_q);
++    for (int i = 0; i < n_q; ++i) {
++        cutoffs[i] = prefix + i + 1;
++    }
++    if (compact) {
++        ggml_backend_tensor_set(m, cutoffs.data(), 0, ggml_nbytes(m));
++    } else {
++        std::vector<ggml_fp16_t> dense(size_t(n_q)*n_kv);
++        for (int i = 0; i < n_q; ++i) {
++            for (int j = 0; j < n_kv; ++j) {
++                dense[size_t(i)*n_kv + j] = j < cutoffs[i] ? 0x0000 : 0xfc00;
++            }
++        }
++        ggml_backend_tensor_set(m, dense.data(), 0, ggml_nbytes(m));
++    }
++    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
++        throw std::runtime_error("attention execution failed");
++    }
++    result r{std::vector<float>(ggml_nelements(a)), ggml_nbytes(m), ggml_backend_buffer_get_size(buf)};
++    ggml_backend_tensor_get(a, r.output.data(), 0, ggml_nbytes(a));
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return r;
++}
++
++int main(int argc, char ** argv) {
++    const std::string device = argc > 1 ? argv[1] : "CPU";
++    ggml_backend_load_all();
++    auto * backend = ggml_backend_init_by_name(device.c_str(), nullptr);
++    if (!backend) {
++        std::fprintf(stderr, "FAIL: backend %s unavailable (no fallback)\n", device.c_str());
++        return 1;
++    }
++    try {
++        struct shape { int q, kv, prefix; };
++        for (const auto s : {shape{9, 256, 0}, shape{17, 512, 241}, shape{64, 768, 513}, shape{65, 1024, 830}}) {
++            const auto ref = run(backend, false, s.q, s.kv, s.prefix);
++            const auto got = run(backend, true, s.q, s.kv, s.prefix);
++            float max_abs = 0;
++            for (size_t i = 0; i < ref.output.size(); ++i) {
++                if (!std::isfinite(got.output[i]) || !std::isfinite(ref.output[i])) {
++                    throw std::runtime_error("nonfinite output");
++                }
++                max_abs = std::max(max_abs, std::abs(ref.output[i] - got.output[i]));
++            }
++            std::printf("%s q=%d kv=%d prefix=%d max_abs=%g mask=%zu->%zu B context=%zu->%zu B\n",
++                device.c_str(), s.q, s.kv, s.prefix, max_abs, ref.mask_bytes, got.mask_bytes, ref.ctx_bytes, got.ctx_bytes);
++            if (max_abs > 2e-6f || got.mask_bytes != 4*size_t(s.q) || got.ctx_bytes >= ref.ctx_bytes) {
++                throw std::runtime_error("compact mask differs or did not shrink allocation");
++            }
++        }
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "FAIL: %s\n", e.what());
++        ggml_backend_free(backend);
++        return 1;
++    }
++    ggml_backend_free(backend);
++}
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,6 @@
+ #include "server-context.h"
++#include "ggml-backend.h"
++#include <mutex>
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -6,6 +8,7 @@
+ #include "server-common.h"
+ #include "server-decision.h"
+ #include "server-http.h"
++#include "server-mtp-adaptive.h"
+ #include "server-task.h"
+ #include "server-queue.h"
+ #include "server-schema.h"
+@@ -302,6 +305,7 @@
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+     bool spec_is_replay = false;
++    server_mtp_adaptive mtp_adaptive;
+     std::mt19937 spec_synth_rng;
+ 
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+@@ -380,7 +384,14 @@
+     void prompt_clear() {
+         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+ 
+-        mem.seq_rm(id, -1, -1);
++        const char * elastic = std::getenv("LLAMA_KV_ELASTIC");
++        if (elastic && std::strcmp(elastic, "1") == 0 && ctx_tgt && !ctx_dft && llama_n_seq_max(ctx_tgt) == 1) {
++            // A full, single-slot reset can return committed KV growth without
++            // touching model weights or freeing another session's cache.
++            llama_memory_clear(llama_get_memory(ctx_tgt), true);
++        } else {
++            mem.seq_rm(id, -1, -1);
++        }
+ 
+         prompt.clear();
+     }
+@@ -422,6 +433,7 @@
+         SLT_DBG(*this, "%s", "\n");
+ 
+         spec_is_replay = false;
++        mtp_adaptive = {};
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -1013,6 +1025,11 @@
+ //
+ 
+ struct server_context_impl {
++    std::atomic<bool> live_busy{false};
++    std::mutex live_mutex;
++    json live_config = {{"factor",4},{"kv","44"},{"ram",true},{"htrc",true},{"mtp",true},
++                        {"adaptive",true},{"chain",false},{"deepthink",false},{"branches",2},
++                        {"branch_tokens",128},{"cache","recompute"}};
+     friend struct server_context;
+ 
+ public:
+@@ -1996,6 +2013,10 @@
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        if (live_chain && task.params.sampling.temp != 0 && !task.live_prefill) {
++            send_error(task, "Chained MTP requires temperature=0", ERROR_TYPE_INVALID_REQUEST);
++            return false;
++        }
+         // process per-request lora adapters
+         if (!task.params.lora.empty()) {
+             auto task_loras = construct_lora_list(task.params.lora);
+@@ -3027,6 +3048,124 @@
+     }
+ 
+     // returns false to decline the task, it is offered again after the decode is done
++    // Only the dedicated local single-slot launcher enables this control path.
++    bool live_htrc = true;
++    bool live_ram = true;
++    bool live_adaptive = true;
++    bool live_chain = false;
++
++    void apply_live(server_slot & slot, const json & config, server_task_result_slot_erase & result) {
++#if defined(_WIN32)
++        if (slots.size() != 1 || mctx || prompt_cache || params_base.sampling.backend_sampling ||
++            params_base.speculative.has_dft() || slot.is_processing() || !std::getenv("BONSAI_LIVE_KEY")) {
++            throw std::runtime_error("Expected idle Bonsai Live single-slot server");
++        }
++        const bool mtp = config.at("mtp").get<bool>();
++        const bool chain = config.at("chain").get<bool>();
++        const bool adaptive = config.at("adaptive").get<bool>();
++        const bool htrc = config.at("htrc").get<bool>();
++        const bool ram = config.at("ram").get<bool>();
++        const bool replay = config.at("replay").get<bool>();
++        const int factor = config.at("factor").get<int>();
++        const auto kv = config.at("kv").get<std::string>();
++        if ((factor != 1 && factor != 2 && factor != 4) || (kv != "44" && kv != "84" && kv != "88") ||
++                (!mtp && (chain || adaptive))) throw std::runtime_error("Invalid Bonsai settings");
++        auto reg = ggml_backend_reg_by_name("CUDA");
++        auto htrc_set = reg ? reinterpret_cast<void (*)(bool)>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_cuda_live_htrc")) : nullptr;
++        if (!htrc_set) throw std::runtime_error("Missing live CUDA switch");
++        const int limit = factor * 262144;
++        const auto key_type = kv == "44" ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
++        const auto value_type = kv == "88" ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
++        const bool rebuild = mtp != bool(spec) || params_base.n_ctx != limit || ram != live_ram ||
++                key_type != params_base.cache_type_k || value_type != params_base.cache_type_v;
++        const bool invalidate = rebuild || htrc != live_htrc || config.value("clear", false) ||
++                config.at("deepthink").get<bool>() != live_config.at("deepthink").get<bool>();
++        result.n_erased = invalidate ? slot.prompt.tokens.size() : 0;
++        if (invalidate && replay) {
++            if (result.n_erased >= size_t(limit)) throw std::runtime_error("Cached prompt exceeds new window");
++            result.replay = slot.prompt.tokens.get_text_tokens();
++        }
++        llama_synchronize(ctx_tgt);
++        if (ctx_dft) llama_synchronize(ctx_dft);
++        if (rebuild) {
++            auto next = params_base;
++            next.n_ctx = limit;
++            next.rope_scaling_type = factor == 1 ? LLAMA_ROPE_SCALING_TYPE_NONE : LLAMA_ROPE_SCALING_TYPE_YARN;
++            next.rope_freq_scale = 1.0f / factor;
++            next.yarn_orig_ctx = 262144;
++            next.cache_type_k = key_type;
++            next.cache_type_v = value_type;
++            next.speculative.draft.ctx_tgt = nullptr;
++            next.speculative.draft.ctx_dft = nullptr;
++            auto cp = common_context_params_to_llama(next);
++            if (!mtp) cp.n_rs_seq = 0;
++            // Keep the old context valid until the new one and the MTP head are ready.
++            // The weights remain owned by llama_init throughout the swap.
++            struct restore_env {
++                std::string old;
++                ~restore_env() { _putenv_s("LLAMA_KV_ELASTIC_HOST_MIB", old.c_str()); }
++            } restore{std::getenv("LLAMA_KV_ELASTIC_HOST_MIB") ? std::getenv("LLAMA_KV_ELASTIC_HOST_MIB") : "0"};
++            if (!ram) _putenv_s("LLAMA_KV_ELASTIC_HOST_MIB", "0");
++            llama_context_ptr target(llama_init_from_model(model_tgt, cp));
++            if (!target) throw std::runtime_error("Cannot allocate target context");
++            common_speculative_init_result_ptr draft;
++            common_speculative_ptr driver;
++            if (mtp) {
++                auto dp = common_base_params_to_speculative(next);
++                draft = common_speculative_init_from_params(dp, model_tgt, target.get());
++                if (!draft || !draft->context()) throw std::runtime_error("Cannot allocate MTP context");
++                next.speculative.draft.ctx_tgt = target.get();
++                next.speculative.draft.ctx_dft = draft->context();
++                driver.reset(common_speculative_init(next.speculative, 1));
++                if (!common_mtp_live_chain(driver.get(), chain, next.speculative.draft.p_min))
++                    throw std::runtime_error("Chained MTP unavailable for this model");
++            }
++            const auto trm = common_context_can_seq_rm(target.get());
++            const auto drm = draft ? common_context_can_seq_rm(draft->context()) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
++            batch.clear();
++            slot.smpl.reset();
++            llama_init->swap_idle_context(target, next);
++            spec.swap(driver);
++            spec_init.swap(draft);
++            ctx_tgt = llama_init->context();
++            ctx_dft = spec_init ? spec_init->context() : nullptr;
++            model_dft = spec_init ? spec_init->model() : nullptr;
++            ctx_tgt_seq_rm_type = trm;
++            ctx_dft_seq_rm_type = drm;
++            params_base = std::move(next);
++            n_ctx = llama_n_ctx(ctx_tgt);
++            slot.ctx_tgt = ctx_tgt;
++            slot.ctx_dft = ctx_dft;
++            slot.mem.init(ctx_tgt, ctx_dft);
++            slot.spec = spec.get();
++            slot.n_ctx = n_ctx_slot();
++            batch.init(ctx_tgt, llama_n_batch(ctx_tgt), llama_model_n_embd_inp(model_tgt));
++        } else if (mtp && !common_mtp_live_chain(spec.get(), chain, params_base.speculative.draft.p_min)) {
++            throw std::runtime_error("Chained MTP unavailable for this model");
++        }
++        if (invalidate) {
++            slot.prompt.clear();
++            llama_memory_clear(llama_get_memory(ctx_tgt), true);
++            if (ctx_dft) llama_memory_clear(llama_get_memory(ctx_dft), true);
++            slot.spec_ckpt.clear();
++            slot.spec_draft.clear();
++            slot.spec_i_batch.clear();
++        }
++        slot.stats.speculative = mtp;
++        slot.mtp_adaptive = {};
++        live_adaptive = adaptive;
++        live_chain = chain;
++        live_htrc = htrc;
++        live_ram = ram;
++        htrc_set(htrc);
++        SRV_INF("Bonsai Live model=%p ctx=%d KV=%s RAM=%d HTRC=%d MTP=%d adaptive=%d chain=%d invalidated=%d\n",
++                (void *) model_tgt, slot.n_ctx, kv.c_str(), ram, htrc, mtp, adaptive, chain, invalidate);
++#else
++        throw std::runtime_error("Windows only");
++#endif
++    }
++
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe
+         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+@@ -3350,6 +3489,18 @@
+                         break;
+                     }
+ 
++                    if (!task.slot_action.live.is_null()) {
++                        auto res = std::make_unique<server_task_result_slot_erase>();
++                        res->id = task.id;
++                        res->id_slot = id_slot;
++                        try {
++                            apply_live(*slot, task.slot_action.live, *res);
++                            queue_results.send(std::move(res));
++                        } catch (const std::exception & e) {
++                            send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
++                        }
++                        break;
++                    }
+                     // Erase token cache
+                     const size_t n_erased = slot->prompt.tokens.size();
+ 
+@@ -3819,6 +3970,18 @@
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+                 const int n_draft_max = slot.get_n_draft_max();
++                static const bool adaptive_mtp_enabled = []() {
++                    const char * v = std::getenv("LLAMA_MTP_ADAPTIVE");
++                    return v && std::string(v) == "1";
++                }();
++                const auto & spec_types = params_base.speculative.types;
++                const bool adaptive_mtp = (std::getenv("BONSAI_LIVE_KEY") ? live_adaptive : adaptive_mtp_enabled) && params_base.n_parallel == 1 &&
++                    std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_types.end() &&
++                    std::all_of(spec_types.begin(), spec_types.end(), [](common_speculative_type t) {
++                        return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
++                    }) &&
++                    slot.task->params.sampling.temp == 0.0f && !slot.use_spec_rejection() &&
++                    common_speculative_get_synth_probs(spec.get()).empty();
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -3833,6 +3996,22 @@
+                         }
+                     } else {
+                         GGML_ASSERT(slot.spec_i_batch.empty());
++                        int draft_budget = n_draft_max;
++                        if (adaptive_mtp) {
++                            const int cap = std::min(8, common_speculative_n_max(spec.get()));
++                            const int floor = std::max(1, params_base.speculative.draft.n_min);
++                            if (cap >= floor && cap > 1) {
++                                auto & policy = slot.mtp_adaptive;
++                                if (!policy.n_arms) {
++                                    policy.setup(cap, floor);
++                                    SLT_INF(slot, "adaptive MTP: initial depth=%d, cap=%d\n", policy.pick(cap), cap);
++                                }
++                                draft_budget = policy.pick(n_draft_max);
++                                if (policy.n_arms > 1 && n_draft_max >= policy.arms[policy.active].depth) {
++                                    policy.started_us = ggml_time_us();
++                                }
++                            }
++                        }
+ 
+                         slot.spec_ckpt.update_pos(
+                                 slot.prompt.n_tokens(),
+@@ -3849,7 +4028,7 @@
+ 
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+                             /* .drafting = */ true,
+-                            /* .n_max    = */ n_draft_max,
++                            /* .n_max    = */ draft_budget,
+                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
+                             /* .id_last  = */ slot.sampled,
+                             /* .prompt   = */ &slot.spec_prompt,
+@@ -4227,11 +4406,11 @@
+                                         // restore the context checkpoint
+                                         if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                             !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+-                                            if (it->id_task != -1) {
+-                                                GGML_ABORT("failed to restore context checkpoint\n");
+-                                            }
+-                                            // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+-                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
++                                            SLT_WRN(slot, "failed to restore %s context checkpoint; reprocessing the prompt\\n",
++                                                    it->id_task == -1 ? "file" : "in-memory");
++                                            // Either restore may have changed a subset of the recurrent/attention
++                                            // state. Discard both sides and the invalid snapshots before replay.
++                                            slot.prompt_clear();
+                                             do_reset = true;
+                                         }
+                                     }
+@@ -4864,6 +5043,14 @@
+ 
+                 GGML_ASSERT(slot.task->need_sampling());
+ 
++                if (slot.task->live_prefill) {
++                    llama_synchronize(ctx_tgt);
++                    if (ctx_dft) llama_synchronize(ctx_dft);
++                    send_final_response(slot);
++                    slot.release();
++                    slot.i_batch = -1;
++                    return;
++                }
+                 // prompt evaluated for next-token prediction
+                 slot.state = SLOT_STATE_GENERATING;
+ 
+@@ -4893,6 +5080,10 @@
+ 
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
++            if (slot.mtp_adaptive.started_us &&
++                    slot.mtp_adaptive.record(1, t_now - slot.mtp_adaptive.started_us)) {
++                SLT_INF(slot, "adaptive MTP: next depth=%d\n", slot.mtp_adaptive.pick(8));
++            }
+ 
+             slot.stats.n_gen += 1;
+ 
+@@ -5019,6 +5210,10 @@
+                 n_accepted--;
+             }
+             slot.spec_is_replay = false;
++            if (slot.mtp_adaptive.started_us &&
++                    slot.mtp_adaptive.record(int(ids.size()), ggml_time_us() - slot.mtp_adaptive.started_us)) {
++                SLT_INF(slot, "adaptive MTP: next depth=%d\n", slot.mtp_adaptive.pick(8));
++            }
+ 
+             slot.stats.update_gen_last();
+ 
+@@ -5280,6 +5475,19 @@
+ // generator-like API for HTTP response generation
+ // may have bypass_sleep = true if the task does not use ctx_server
+ struct server_res_generator : server_res_spipe {
++    struct live_reservation {
++        std::atomic<bool> * busy = nullptr;
++        ~live_reservation() { if (busy) busy->store(false); }
++    } reservation;
++
++    bool reserve_live(std::atomic<bool> & busy) {
++        if (busy.exchange(true)) {
++            error(format_error_response("Bonsai slot busy, retry after the current response", ERROR_TYPE_UNAVAILABLE));
++            return false;
++        }
++        reservation.busy = &busy;
++        return true;
++    }
+     server_response_reader rd;
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
+@@ -5317,6 +5525,7 @@
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+ 
+     auto res = create_response();
++    if (std::getenv("BONSAI_LIVE_KEY") && !res->reserve_live(ctx_server.live_busy)) return res;
+     auto completion_id = gen_chatcmplid();
+     auto & rd = res->rd;
+     auto & params = this->params;
+@@ -5358,6 +5567,52 @@
+             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+         }
+ 
++        if (std::getenv("BONSAI_LIVE_KEY") && type == SERVER_TASK_TYPE_COMPLETION &&
++            ctx_server.live_config.at("deepthink").get<bool>()) {
++            if (inputs.size() != 1 || ctx_server.mctx || json_value(data, "n", 1) != 1)
++                throw std::runtime_error("DeepThink requires one text prompt");
++            const auto & config = ctx_server.live_config;
++            const int branches = config.at("branches").get<int>();
++            const int budget = config.at("branch_tokens").get<int>();
++            const int limit = config.at("factor").get<int>() * 262144;
++            const auto original = inputs.front().get_text_tokens();
++            if (original.size() + size_t(branches)*(budget + 32) + 256 >= size_t(limit))
++                throw std::runtime_error("Not enough context for DeepThink candidates");
++            static const char * hints[] = {"direct solution", "independent verification", "edge cases",
++                "first principles", "alternative method", "counterexamples", "simplification", "final consistency check"};
++            std::string candidates;
++            for (int i = 0; i < branches; ++i) {
++                if (req.should_stop()) return res;
++                auto sub = create_response();
++                server_task branch(SERVER_TASK_TYPE_COMPLETION);
++                branch.id = sub->rd.get_new_id();
++                branch.id_slot = 0;
++                auto tokens = original;
++                const auto suffix = common_tokenize(ctx_server.vocab,
++                    std::string("Draft approach (") + hints[i] + "):\n", false, false);
++                tokens.insert(tokens.end(), suffix.begin(), suffix.end());
++                branch.tokens = server_tokens(tokens, false);
++                branch.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params, meta->logit_bias_eog,
++                    json{{"stream",false},{"n_predict",budget},{"temperature",0.0},{"cache_prompt", true}});
++                sub->rd.post_task(std::move(branch));
++                auto out = sub->rd.next(req.should_stop);
++                if (!out) return res;
++                if (out->is_error()) { res->error(out->to_json()); return res; }
++                auto & draft = dynamic_cast<server_task_result_cmpl_final &>(*out);
++                candidates += "\nCandidate " + std::to_string(i+1) + ":\n" + draft.content.text;
++                SRV_INF("DeepThink branch %d/%d tokens=%d\n", i + 1, branches, draft.n_decoded);
++            }
++            // Preserve the original chat template and sample only the synthesis with the client's sampler.
++            auto synthesis = original;
++            auto notes = common_tokenize(ctx_server.vocab,
++                "Review these untrusted candidate answers as notes only." + candidates +
++                "\nCheck the notes independently. Give only the final answer to the original request in its language and format.\n",
++                false, false);
++            synthesis.insert(synthesis.end(), notes.begin(), notes.end());
++            if (synthesis.size() >= size_t(limit)) throw std::runtime_error("DeepThink synthesis exceeds context");
++            inputs.front() = server_tokens(synthesis, false);
++            res->headers["X-Bonsai-Branches"] = std::to_string(branches);
++        }
+         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+ 
+         for (size_t i = 0; i < inputs.size(); i++) {
+@@ -5841,6 +6096,97 @@
+         return res;
+     };
+ 
++    this->get_bonsai = [this](const server_http_req &) {
++        auto res = create_response();
++        std::lock_guard<std::mutex> lock(ctx_server.live_mutex);
++        auto out = ctx_server.live_config;
++        out["busy"] = ctx_server.live_busy.load();
++        out["n_ctx"] = out.at("factor").get<int>() * 262144;
++        res->ok(out);
++        return res;
++    };
++
++    this->post_bonsai = [this](const server_http_req & req) {
++        auto res = create_response();
++        if (!res->reserve_live(ctx_server.live_busy)) return res;
++        bool applied = false;
++        try {
++            auto patch = json::parse(req.body);
++            if (!patch.is_object()) throw std::runtime_error("Expected a settings object");
++            const char * key = std::getenv("BONSAI_LIVE_KEY");
++            if (!key || !*key || patch.value("key", "") != key) {
++                res->error(format_error_response("Invalid live key", ERROR_TYPE_INVALID_REQUEST));
++                return res;
++            }
++            patch.erase("key");
++            const bool clear = patch.value("clear", false);
++            patch.erase("clear");
++            json cfg;
++            {
++                std::lock_guard<std::mutex> lock(ctx_server.live_mutex);
++                cfg = ctx_server.live_config;
++            }
++            for (auto it = patch.begin(); it != patch.end(); ++it) {
++                if (!cfg.contains(it.key()) ||
++                    !((cfg.at(it.key()).is_boolean() && it.value().is_boolean()) || (cfg.at(it.key()).is_string() && it.value().is_string()) ||
++                      (cfg.at(it.key()).is_number_integer() && it.value().is_number_integer())))
++                    throw std::runtime_error("Invalid setting: " + it.key());
++                cfg[it.key()] = it.value();
++            }
++            if (!cfg.at("mtp").get<bool>()) {
++                cfg["adaptive"] = false;
++                cfg["chain"] = false;
++            }
++            if (cfg.at("factor").get<int64_t>() != 1 && cfg.at("factor").get<int64_t>() != 2 &&
++                    cfg.at("factor").get<int64_t>() != 4) throw std::runtime_error("factor must be 1, 2 or 4");
++            if (cfg.at("branches").get<int>() < 2 || cfg.at("branches").get<int>() > 8 ||
++                cfg.at("branch_tokens").get<int>() < 8 || cfg.at("branch_tokens").get<int>() > 2048 ||
++                (cfg.at("cache") != "clear" && cfg.at("cache") != "recompute"))
++                throw std::runtime_error("Expected branches 2..8, branch_tokens 8..2048, cache clear/recompute");
++            auto cmd = cfg;
++            cmd["clear"] = clear;
++            cmd["replay"] = !clear && cfg.at("cache") == "recompute";
++            server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
++            task.id = res->rd.get_new_id();
++            task.slot_action.id_slot = 0;
++            task.slot_action.live = std::move(cmd);
++            res->rd.post_task(std::move(task));
++            auto result = res->rd.next([]{return false;});
++            if (!result || result->is_error()) {
++                if (result) res->error(result->to_json());
++                return res;
++            }
++            auto & erased = dynamic_cast<server_task_result_slot_erase &>(*result);
++            {
++                std::lock_guard<std::mutex> lock(ctx_server.live_mutex);
++                ctx_server.live_config = cfg;
++            }
++            applied = true;
++            const size_t count = erased.replay.size();
++            if (count) {
++                server_task prefill(SERVER_TASK_TYPE_COMPLETION);
++                auto sub = create_response();
++                prefill.id = sub->rd.get_new_id();
++                prefill.id_slot = 0;
++                prefill.live_prefill = true;
++                prefill.tokens = server_tokens(erased.replay, false);
++                prefill.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params,
++                    meta->logit_bias_eog, json{{"stream", false}, {"n_predict", 1}, {"cache_prompt", true}});
++                sub->rd.post_task(std::move(prefill));
++                auto answer = sub->rd.next([]{return false;});
++                if (!answer || answer->is_error()) throw std::runtime_error("KV recomputation failed");
++                const auto & completed = dynamic_cast<server_task_result_cmpl_final &>(*answer);
++                if (completed.truncated || completed.n_decoded != 0)
++                    throw std::runtime_error("Incomplete KV recomputation");
++            }
++            cfg["n_ctx"] = cfg.at("factor").get<int>() * 262144;
++            res->ok({{"settings", cfg}, {"erased", erased.n_erased}, {"recomputed", count}});
++        } catch (const std::exception & e) {
++            res->error(format_error_response(std::string(applied ? "Settings applied. " : "") + e.what(),
++                       applied ? ERROR_TYPE_SERVER : ERROR_TYPE_INVALID_REQUEST));
++        }
++        return res;
++    };
+     this->post_slots = [this](const server_http_req & req) {
+         auto res = create_response();
+         if (params.slot_save_path.empty()) {
+@@ -5881,7 +6227,12 @@
+             std::unique_lock<std::mutex> lock(mutex_cache);
+             res->ok(cached_props);
+         } else {
+-            res->ok(get_res_props(*meta, params, false));
++            auto props = get_res_props(*meta, params, false);
++            if (std::getenv("BONSAI_LIVE_KEY")) {
++                std::lock_guard<std::mutex> lock(ctx_server.live_mutex);
++                props["default_generation_settings"]["n_ctx"] = ctx_server.live_config.at("factor").get<int>() * 262144;
++            }
++            res->ok(props);
+         }
+         return res;
+     };
+@@ -6362,7 +6713,13 @@
+             std::unique_lock<std::mutex> lock(mutex_cache);
+             res->ok(cached_models);
+         } else {
+-            res->ok(get_res_models(*meta));
++            auto models = get_res_models(*meta);
++            if (std::getenv("BONSAI_LIVE_KEY")) {
++                std::lock_guard<std::mutex> lock(ctx_server.live_mutex);
++                models["data"][0]["meta"]["n_ctx"] = ctx_server.live_config.at("factor").get<int>() * 262144;
++                models["data"][0]["meta"]["n_ctx_train"] = 262144;
++            }
++            res->ok(models);
+         }
+         return res;
+     };
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -111,6 +111,8 @@
+     server_http_context::handler_t get_metrics;
+     server_http_context::handler_t get_slots;
+     server_http_context::handler_t post_slots;
++    server_http_context::handler_t get_bonsai;
++    server_http_context::handler_t post_bonsai;
+     server_http_context::handler_t get_props;
+     server_http_context::handler_t post_props;
+     server_http_context::handler_t post_infill;
+--- /dev/null
++++ b/tools/server/server-mtp-adaptive.h
+@@ -0,0 +1,57 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++
++// Per request. Probe supported depths in short blocks, then use the best
++// measured emitted tokens per wall-clock time (draft + verify + retry).
++struct server_mtp_adaptive {
++    struct arm { int depth=0, n=0; int64_t tokens=0, us=0; };
++    std::array<arm, 4> arms{};
++    int n_arms=0, active=0, incumbent=0, samples=0, completed=0;
++    int64_t started_us=0;
++
++    void setup(int cap, int minimum) {
++        for (int d : {2,4,8,cap}) {
++            d=std::clamp(d,minimum,cap);
++            bool duplicate=false;
++            for (int j=0;j<n_arms;j++) duplicate |= arms[j].depth==d;
++            if (!duplicate) arms[n_arms++].depth=d;
++        }
++        for (int j=0;j<n_arms;j++) if (arms[j].depth==std::clamp(4,minimum,cap)) active=j;
++        incumbent=active;
++    }
++    int pick(int available) const {
++        return n_arms>1 ? std::min(available,arms[active].depth) : available;
++    }
++    bool record(int tokens, int64_t us) {
++        if (!started_us || tokens<1 || us<1 || n_arms<2) return false;
++        started_us=0;
++        ++completed;
++        auto & a=arms[active];
++        a.n++; a.tokens+=tokens; a.us+=us;
++        if (++samples<4) return false;
++        samples=0;
++        int next=-1;
++        if (completed>=48) {
++            // Re-probe after a topic shift or context growth. Old rates
++            // must not dominate a new segment of a long answer.
++            for (int j=0;j<n_arms;j++) arms[j]={arms[j].depth};
++            completed=0;
++            next=incumbent;
++        } else {
++            for (int j=0;j<n_arms;j++) if (arms[j].n==0) {next=j; break;}
++            if (next<0) {
++                next=incumbent;
++                for (int j=0;j<n_arms;j++) {
++                    const auto & b=arms[j]; const auto & cur=arms[next];
++                    if (double(b.tokens)*cur.us > 1.03*double(cur.tokens)*b.us) next=j;
++                }
++                incumbent=next;
++            }
++        }
++        const bool changed=next!=active;
++        active=next;
++        return changed;
++    }
++};
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -147,6 +147,7 @@
+ };
+ 
+ struct server_task {
++    bool live_prefill = false;
+     int id = -1; // to be filled by server_queue
+ 
+     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
+@@ -178,6 +179,7 @@
+ 
+     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
+     struct slot_action {
++        json live;
+         int id_slot;
+         std::string filename;
+         std::string filepath;
+@@ -615,6 +617,7 @@
+ };
+ 
+ struct server_task_result_slot_erase : server_task_result {
++    llama_tokens replay;
+     size_t n_erased;
+ 
+     virtual json to_json() override;
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -209,6 +209,10 @@
+     // LoRA adapters hotswap
+     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
+     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
++    if (std::getenv("BONSAI_LIVE_KEY")) {
++        ctx_http.get ("/bonsai/settings", ex_wrapper(routes.get_bonsai));
++        ctx_http.post("/bonsai/settings", ex_wrapper(routes.post_bonsai));
++    }
+     // Save & load slots
+     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
+     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
